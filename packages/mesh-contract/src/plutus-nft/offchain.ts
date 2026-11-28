@@ -11,12 +11,16 @@ import {
 import {
   applyCborEncoding,
   applyParamsToScript,
+  collateral,
   deserializeAddress,
+  metadata,
+  mint,
+  output,
   resolveScriptHash,
   serializeAddressObj,
   serializePlutusScript,
+  spend,
   UTxO,
-  utxoToTxIn,
 } from "@meshsdk/core";
 import { parseDatumCbor } from "@meshsdk/core-cst";
 
@@ -68,13 +72,14 @@ export class MeshPlutusNFTContract extends MeshTxInitiator {
     if (contract.paramUtxo) {
       this.paramUtxo = contract.paramUtxo;
     }
+    // On the contract's network: the builder's, or that of `networkId` with `mesh`
     this.oracleAddress = serializePlutusScript(
       {
         code: applyCborEncoding(blueprint.validators[0]!.compiledCode),
         version: "V3",
       },
       inputs.stakeCredential,
-      inputs.networkId,
+      this.networkId,
     ).address;
   }
 
@@ -89,8 +94,11 @@ export class MeshPlutusNFTContract extends MeshTxInitiator {
    * ```
    */
   setupOracle = async (lovelacePrice: number) => {
-    const { utxos, collateral, walletAddress } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      collateral: walletCollateral,
+      walletAddress,
+    } = await this.getWalletInfoForTx();
     if (utxos?.length <= 0) {
       throw new Error("No UTxOs found");
     }
@@ -106,29 +114,31 @@ export class MeshPlutusNFTContract extends MeshTxInitiator {
     const { pubKeyHash, stakeCredentialHash } =
       deserializeAddress(walletAddress);
 
-    const txHex = await this.mesh
-      .txIn(...utxoToTxIn(paramUtxo))
-      .mintPlutusScriptV3()
-      .mint("1", policyId, tokenName)
-      .mintingScript(paramScript)
-      .mintRedeemerValue(mConStr0([]))
-      .txOut(this.oracleAddress, [{ unit: policyId, quantity: "1" }])
-      .txOutInlineDatumValue(
-        mConStr0([
-          0,
-          lovelacePrice,
-          mPubKeyAddress(pubKeyHash, stakeCredentialHash),
-        ]),
-      )
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
+    // The oracle token's policy mints only in a transaction that spends the parameter UTxO
+    const txHex = await this.buildTx(
+      [
+        spend.pubKey({ utxo: paramUtxo }),
+        mint.plutus({
+          script: { code: paramScript, version: "V3" },
+          redeemer: { data: mConStr0([]) },
+          assets: { [tokenName]: 1n },
+        }),
+        output({
+          address: this.oracleAddress,
+          value: [{ unit: policyId, quantity: "1" }],
+          datum: {
+            type: "inline",
+            data: mConStr0([
+              0,
+              lovelacePrice,
+              mPubKeyAddress(pubKeyHash, stakeCredentialHash),
+            ]),
+          },
+        }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
 
     this.paramUtxo = paramUtxo.input;
 
@@ -150,8 +160,11 @@ export class MeshPlutusNFTContract extends MeshTxInitiator {
    * ```
    */
   mintPlutusNFT = async (assetMetadata?: AssetMetadata) => {
-    const { utxos, collateral, walletAddress } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      collateral: walletCollateral,
+      walletAddress,
+    } = await this.getWalletInfoForTx();
     if (utxos?.length <= 0) {
       throw new Error("No UTxOs found");
     }
@@ -169,44 +182,52 @@ export class MeshPlutusNFTContract extends MeshTxInitiator {
     const tokenName = `${this.collectionName} (${nftIndex})`;
     const tokenNameHex = stringToHex(tokenName);
 
+    // The count is read from the datum as a bigint
     const updatedOracleDatum: OracleDatum = conStr0([
-      integer((nftIndex as number) + 1),
+      integer(BigInt(nftIndex) + 1n),
       integer(lovelacePrice),
       feeCollectorAddressObj,
     ]);
 
-    const tx = this.mesh
-      .spendingPlutusScriptV3()
-      .txIn(...utxoToTxIn(oracleUtxo))
-      .txInRedeemerValue(mConStr0([]))
-      .txInScript(this.getOracleCbor())
-      .txInInlineDatumPresent()
-      .txOut(this.oracleAddress, [{ unit: oracleNftPolicyId, quantity: "1" }])
-      .txOutInlineDatumValue(updatedOracleDatum, "JSON")
-      .mintPlutusScriptV3()
-      .mint("1", policyId, tokenNameHex)
-      .mintingScript(this.getNFTCbor());
-
-    if (assetMetadata) {
-      const metadata = { [policyId]: { [tokenName]: { ...assetMetadata } } };
-      tx.metadataValue(721, metadata);
-    }
-
-    tx.mintRedeemerValue(mConStr0([]))
-      .txOut(feeCollectorAddress, [
-        { unit: "lovelace", quantity: lovelacePrice.toString() },
-      ])
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos);
-
-    const txHex = await tx.complete();
-    return txHex;
+    // The oracle goes back to its address with the count up by one, the fee goes to the
+    // collector, and the NFT to the change address
+    return this.buildTx(
+      [
+        spend.plutus({
+          utxo: oracleUtxo,
+          script: { code: this.getOracleCbor(), version: "V3" },
+          redeemer: { data: mConStr0([]) },
+          datum: "inline",
+        }),
+        output({
+          address: this.oracleAddress,
+          value: [{ unit: oracleNftPolicyId, quantity: "1" }],
+          datum: {
+            type: "inline",
+            data: { type: "JSON", content: updatedOracleDatum },
+          },
+        }),
+        mint.plutus({
+          script: { code: this.getNFTCbor(), version: "V3" },
+          redeemer: { data: mConStr0([]) },
+          assets: { [tokenNameHex]: 1n },
+        }),
+        ...(assetMetadata
+          ? [
+              metadata({
+                metadataLabel: 721,
+                value: { [policyId]: { [tokenName]: { ...assetMetadata } } },
+              }),
+            ]
+          : []),
+        output({
+          address: feeCollectorAddress,
+          value: [{ unit: "lovelace", quantity: lovelacePrice.toString() }],
+        }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   /**
