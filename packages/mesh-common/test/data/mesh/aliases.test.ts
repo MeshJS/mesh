@@ -3,9 +3,11 @@ import {
   byteString,
   integer,
   mAssetClass,
+  mOption,
   mOutputReference,
   mTuple,
   mTxOutRef,
+  option,
   outputReference,
   tuple,
   txOutRef,
@@ -53,6 +55,40 @@ describe("Plutus data type", () => {
         mTuple(testTxHash, 1, 3),
         tuple(byteString(testTxHash), integer(1), integer(3)),
       );
+      expect(meshCbor).toBe(jsonCbor);
+    });
+  });
+  describe("option", () => {
+    test("option - some", () => {
+      const [meshCbor, jsonCbor] = serializeData(
+        mOption(1),
+        option(integer(1)),
+      );
+      expect(meshCbor).toBe(jsonCbor);
+    });
+    test("option - some zero", () => {
+      const [meshCbor, jsonCbor] = serializeData(
+        mOption(0),
+        option(integer(0)),
+      );
+      expect(meshCbor).toBe(jsonCbor);
+    });
+    test("option - some zero bigint", () => {
+      const [meshCbor, jsonCbor] = serializeData(
+        mOption(0n),
+        option(integer(0)),
+      );
+      expect(meshCbor).toBe(jsonCbor);
+    });
+    test("option - some empty byte string", () => {
+      const [meshCbor, jsonCbor] = serializeData(
+        mOption(""),
+        option(byteString("")),
+      );
+      expect(meshCbor).toBe(jsonCbor);
+    });
+    test("option - none", () => {
+      const [meshCbor, jsonCbor] = serializeData(mOption(), option());
       expect(meshCbor).toBe(jsonCbor);
     });
   });
