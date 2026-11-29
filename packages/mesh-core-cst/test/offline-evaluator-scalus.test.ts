@@ -4,7 +4,10 @@ import * as scalus from "scalus";
 import { ScriptEvaluationError, SLOT_CONFIG_NETWORK } from "@meshsdk/common";
 import { OfflineFetcher } from "@meshsdk/core";
 
-import { OfflineEvaluatorScalus } from "../src/offline-providers";
+import {
+  OfflineEvaluator,
+  OfflineEvaluatorScalus,
+} from "../src/offline-providers";
 
 // Scalus as the evaluator loads it, with every TxEvaluator and ScriptCache it builds recorded.
 const built = {
@@ -349,5 +352,9 @@ describe("OfflineEvaluatorScalus", () => {
       expect(await custom.evaluateTx(txHex)).toStrictEqual([original]);
       expect(built.txEvaluators).toBe(0);
     });
+  });
+
+  it("is OfflineEvaluator, the name it had in @meshsdk/core-csl", () => {
+    expect(OfflineEvaluator).toBe(OfflineEvaluatorScalus);
   });
 });
