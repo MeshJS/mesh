@@ -312,3 +312,19 @@ export class OfflineEvaluatorScalus implements IEvaluator {
     return this.txEvaluator;
   }
 }
+
+/**
+ * The offline evaluator under the name it had in `@meshsdk/core-csl`: the same class as
+ * {@link OfflineEvaluatorScalus}. The constructor and `evaluateTx` take the arguments that
+ * evaluator took. Unlike it, this one:
+ * - rejects for a failing script with a `ScriptEvaluationError` naming the first redeemer that
+ *   failed, where that evaluator threw an `Error` whose message listed them as JSON;
+ * - costs at protocol version 11 unless given another `protocolMajorVersion`; the units of that
+ *   evaluator match version 10, so they can differ;
+ * - needs a `slotConfig` on `"testnet"` to evaluate a transaction with a validity interval;
+ * - takes the network, slot config and cost models of a builder it is given to, through
+ *   `configure`, except a slot config given to the constructor;
+ * - loads Scalus, an ES module: under Jest, Node needs `--experimental-vm-modules`.
+ */
+export const OfflineEvaluator = OfflineEvaluatorScalus;
+export type OfflineEvaluator = OfflineEvaluatorScalus;

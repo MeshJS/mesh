@@ -7,3 +7,4 @@ export * from "@meshsdk/transaction";
 export * from "@meshsdk/wallet";
 
 export { checkSignature, signData, generateNonce } from "@meshsdk/core-cst";
+export { OfflineEvaluator } from "@meshsdk/core-cst";
