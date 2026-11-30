@@ -509,8 +509,6 @@ export type DeclaredOutputs = {
    * Reference-script sizes declared for out refs whose UTxO the build does not know, for the fee
    */
   readonly scriptSizes: ReadonlyMap<string, number>;
-  /** Out refs named as collateral that selection may still spend, as the old builder's did */
-  readonly selectableCollateral: ReadonlySet<string>;
 };
 
 /** The key `DeclaredOutputs` travels under in the options of a build */
@@ -2784,13 +2782,8 @@ export class TxBuilder {
       type: "payer",
       changeAddress: payer.changeAddress,
       utxos: payerUtxos.length,
-      selectable: paymentPool(
-        filled,
-        selectable,
-        refused || undefined,
-        0,
-        declared?.selectableCollateral,
-      ).pool.length,
+      selectable: paymentPool(filled, selectable, refused || undefined).pool
+        .length,
     });
     if (fetched.length > 0) emit({ type: "fetched", outRefs: fetched });
 
@@ -2824,10 +2817,7 @@ export class TxBuilder {
       ...(coinSelection && { coinSelection }),
       ...(sendAllTo !== undefined && { sendAllTo }),
       known,
-      ...(declared && {
-        scriptSizes: declared.scriptSizes,
-        selectableCollateral: declared.selectableCollateral,
-      }),
+      ...(declared && { scriptSizes: declared.scriptSizes }),
       ...(fee !== undefined && { fee }),
       registeredPools: new Set(registeredPools ?? []),
       extraKeyWitnesses: extraKeyWitnesses ?? 0,

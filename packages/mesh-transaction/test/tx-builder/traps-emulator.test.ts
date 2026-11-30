@@ -141,7 +141,7 @@ describe("TxBuilder's input traps on the emulator", () => {
     await submit(emulator, built);
   });
 
-  it("spends a collateral part's UTxO only when a spend part names it too", async () => {
+  it("selects a collateral part's UTxO for payment unless the payer leaves it out", async () => {
     const putUp = at(address, 50);
     const [first, second] = [locked(), locked()];
     const emulator = await emulatorWith([
@@ -150,22 +150,37 @@ describe("TxBuilder's input traps on the emulator", () => {
       first,
       second,
     ]);
-
-    const kept = await build(emulator, [
-      unlock(first, plutusScript),
+    const parts = (lock: Utxo): TxPart[] => [
+      unlock(lock, plutusScript),
       collateral({ utxo: putUp }),
       output({ address, value: { lovelace: 30_000_000n } }),
-    ]);
-    const { body } = kept.prototype;
-    expect(outRefs(body.collateral)).toEqual([keyOf(putUp)]);
-    expect(outRefs(body.inputs)).not.toContain(keyOf(putUp));
-    await submit(emulator, kept);
+    ];
+    const builder = new TxBuilder({
+      network,
+      provider: emulator,
+      evaluator: emulator,
+    });
+    const utxos = await emulator.fetchAddressUTxOs(address);
 
-    const spent = await build(emulator, [
-      unlock(second, plutusScript),
-      spend.pubKey({ utxo: putUp }),
-      collateral({ utxo: putUp }),
-    ]);
+    // Refused by the filter, or left out of the payer's UTxOs: the other UTxO pays
+    const refused = await builder.build(parts(first), {
+      payer: { changeAddress: address, utxos },
+      canSelect: (utxo) => keyOf(utxo) !== keyOf(putUp),
+    });
+    const leftOut = await builder.build(parts(first), {
+      payer: {
+        changeAddress: address,
+        utxos: utxos.filter(({ input }) => input.txHash !== putUp.txHash),
+      },
+    });
+    for (const { prototype } of [refused, leftOut]) {
+      expect(outRefs(prototype.body.collateral)).toEqual([keyOf(putUp)]);
+      expect(outRefs(prototype.body.inputs)).not.toContain(keyOf(putUp));
+    }
+    await submit(emulator, refused);
+
+    // Among the payer's UTxOs it is selected as any other, here as the largest
+    const spent = await build(emulator, parts(second));
     expect(outRefs(spent.prototype.body.collateral)).toEqual([keyOf(putUp)]);
     expect(outRefs(spent.prototype.body.inputs)).toContain(keyOf(putUp));
     await submit(emulator, spent);

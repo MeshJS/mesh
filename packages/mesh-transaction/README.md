@@ -373,7 +373,10 @@ Collateral inputs given as `collateral(...)` parts that do not cover the collate
 the same way, after them: from the payer's UTxOs (never a given one again, and no more than
 `maxCollateralInputs` in all), else from the answer of `getCollateral`. With the build option
 `topUpCollateral: false` they are put up as given, and collateral they do not cover is
-`INSUFFICIENT_COLLATERAL`.
+`INSUFFICIENT_COLLATERAL`. A UTxO a `collateral(...)` part puts up stays selectable for payment:
+when the payer's UTxOs hold it (a snapshot's `utxos`, a wallet's `getUtxos`), selection may spend
+it as an input too, which the ledger allows. To keep it unspent, leave it out of the payer's UTxOs
+or refuse it with `canSelect`; it is put up as collateral either way.
 
 With the build option `collateralReturn: false` the transaction carries collateral inputs only,
 neither a collateral return nor a total collateral: all of their lovelace is at stake if a script
