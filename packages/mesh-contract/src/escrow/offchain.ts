@@ -3,7 +3,6 @@ import {
   conStr0,
   ConStr1,
   conStr1,
-  DEFAULT_REDEEMER_BUDGET,
   mConStr1,
   mConStr2,
   MeshValue,
@@ -14,12 +13,16 @@ import {
 } from "@meshsdk/common";
 import {
   Asset,
+  collateral,
   deserializeAddress,
   deserializeDatum,
+  guard,
   mergeAssets,
+  output,
+  OutputPart,
   serializeAddressObj,
+  spend,
   UTxO,
-  utxoToTxIn,
 } from "@meshsdk/core";
 import { applyParamsToScript } from "@meshsdk/core-cst";
 
@@ -88,27 +91,36 @@ export class MeshEscrowContract extends MeshTxInitiator {
   initiateEscrow = async (escrowAmount: Asset[]): Promise<string> => {
     const { utxos, walletAddress } = await this.getWalletInfoForTx();
 
-    await this.mesh
-      .txOut(this.scriptAddress, escrowAmount)
-      .txOutInlineDatumValue(
-        initiateEscrowDatum(walletAddress, escrowAmount),
-        "JSON",
-      )
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
-    return this.mesh.txHex;
+    return this.buildTx(
+      output({
+        address: this.scriptAddress,
+        value: escrowAmount,
+        datum: {
+          type: "inline",
+          data: {
+            type: "JSON",
+            content: initiateEscrowDatum(walletAddress, escrowAmount),
+          },
+        },
+      }),
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   cancelEscrow = async (escrowUtxo: UTxO): Promise<string> => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
 
     const inputDatum = deserializeDatum<InitiationDatum | ActiveEscrowDatum>(
       escrowUtxo.output.plutusData!,
     );
 
-    if (inputDatum.constructor === 1) {
+    // An active escrow pays each party back; the datum's constructor is read as a bigint
+    const refunds: OutputPart[] = [];
+    if (Number(inputDatum.constructor) === 1) {
       const [
         initiatorAddressObj,
         initiatorAmount,
@@ -129,36 +141,37 @@ export class MeshEscrowContract extends MeshTxInitiator {
       const recipientToReceive = MeshValue.fromValue(
         recipientAmount!,
       ).toAssets();
-      this.mesh
-        .txOut(initiatorAddress, initiatorToReceive)
-        .txOut(recipientAddress, recipientToReceive);
+      refunds.push(
+        output({ address: initiatorAddress, value: initiatorToReceive }),
+        output({ address: recipientAddress, value: recipientToReceive }),
+      );
     }
 
-    await this.mesh
-      .spendingPlutusScript(this.languageVersion)
-      .txIn(...utxoToTxIn(escrowUtxo))
-      .spendingReferenceTxInInlineDatumPresent()
-      .spendingReferenceTxInRedeemerValue(mConStr1([]))
-      .txInScript(this.scriptCbor)
-      .requiredSignerHash(deserializeAddress(walletAddress).pubKeyHash)
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
-    return this.mesh.txHex;
+    return this.buildTx(
+      [
+        ...refunds,
+        spend.plutus({
+          utxo: escrowUtxo,
+          script: { code: this.scriptCbor, version: this.languageVersion },
+          redeemer: { data: mConStr1([]) },
+          datum: "inline",
+        }),
+        guard.pubKey({ keyHash: deserializeAddress(walletAddress).pubKeyHash }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   recipientDeposit = async (
     escrowUtxo: UTxO,
     depositAmount: Asset[],
   ): Promise<string> => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
 
     const inputDatum = deserializeDatum<InitiationDatum>(
       escrowUtxo.output.plutusData!,
@@ -172,33 +185,39 @@ export class MeshEscrowContract extends MeshTxInitiator {
     const inputAssets = MeshValue.fromValue(inputDatum.fields[1]).toAssets();
     const escrowAmount = mergeAssets([...depositAmount, ...inputAssets]);
 
-    await this.mesh
-      .spendingPlutusScript(this.languageVersion)
-      .txIn(...utxoToTxIn(escrowUtxo))
-      .spendingReferenceTxInInlineDatumPresent()
-      .txInRedeemerValue(
-        recipientDepositRedeemer(walletAddress, depositAmount),
-        "JSON",
-        DEFAULT_REDEEMER_BUDGET,
-      )
-      .txInScript(this.scriptCbor)
-      .txOut(this.scriptAddress, escrowAmount)
-      .txOutInlineDatumValue(outputDatum, "JSON")
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
-    return this.mesh.txHex;
+    return this.buildTx(
+      [
+        spend.plutus({
+          utxo: escrowUtxo,
+          script: { code: this.scriptCbor, version: this.languageVersion },
+          redeemer: {
+            data: {
+              type: "JSON",
+              content: recipientDepositRedeemer(walletAddress, depositAmount),
+            },
+          },
+          datum: "inline",
+        }),
+        output({
+          address: this.scriptAddress,
+          value: escrowAmount,
+          datum: {
+            type: "inline",
+            data: { type: "JSON", content: outputDatum },
+          },
+        }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   completeEscrow = async (escrowUtxo: UTxO): Promise<string> => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
 
     const inputDatum = deserializeDatum<ActiveEscrowDatum>(
       escrowUtxo.output.plutusData!,
@@ -220,26 +239,26 @@ export class MeshEscrowContract extends MeshTxInitiator {
     const initiatorToReceive = MeshValue.fromValue(recipientAmount).toAssets();
     const recipientToReceive = MeshValue.fromValue(initiatorAmount).toAssets();
 
-    await this.mesh
-      .spendingPlutusScript(this.languageVersion)
-      .txIn(...utxoToTxIn(escrowUtxo))
-      .spendingReferenceTxInInlineDatumPresent()
-      .spendingReferenceTxInRedeemerValue(mConStr2([]))
-      .txInScript(this.scriptCbor)
-      .txOut(initiatorAddress, initiatorToReceive)
-      .txOut(recipientAddress, recipientToReceive)
-      .requiredSignerHash(deserializeAddress(recipientAddress).pubKeyHash)
-      .requiredSignerHash(deserializeAddress(initiatorAddress).pubKeyHash)
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
-    return this.mesh.txHex;
+    return this.buildTx(
+      [
+        spend.plutus({
+          utxo: escrowUtxo,
+          script: { code: this.scriptCbor, version: this.languageVersion },
+          redeemer: { data: mConStr2([]) },
+          datum: "inline",
+        }),
+        output({ address: initiatorAddress, value: initiatorToReceive }),
+        output({ address: recipientAddress, value: recipientToReceive }),
+        guard.pubKey({
+          keyHash: deserializeAddress(recipientAddress).pubKeyHash,
+        }),
+        guard.pubKey({
+          keyHash: deserializeAddress(initiatorAddress).pubKeyHash,
+        }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   getUtxoByTxHash = async (txHash: string): Promise<UTxO | undefined> => {

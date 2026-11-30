@@ -12,10 +12,13 @@ import {
 } from "@meshsdk/common";
 import {
   Asset,
+  collateral,
   deserializeDatum,
+  mint,
+  output,
   resolveScriptHash,
+  spend,
   UTxO,
-  utxoToTxIn,
 } from "@meshsdk/core";
 import { applyParamsToScript } from "@meshsdk/core-cst";
 
@@ -83,8 +86,11 @@ export class MeshGiftCardContract extends MeshTxInitiator {
     tokenName: string,
     giftValue: Asset[],
   ): Promise<string> => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
     const tokenNameHex = stringToHex(tokenName);
     const firstUtxo = utxos[0];
     if (firstUtxo === undefined) throw new Error("No UTXOs available");
@@ -107,40 +113,47 @@ export class MeshGiftCardContract extends MeshTxInitiator {
 
     const redeemAddr = this.getScriptAddress(redeemScript.code);
 
-    await this.mesh
-      .txIn(...utxoToTxIn(firstUtxo))
-      .mintPlutusScript(this.languageVersion)
-      .mint("1", giftCardPolicy, tokenNameHex)
-      .mintingScript(giftCardScript)
-      .mintRedeemerValue(mConStr0([]))
-      .txOut(redeemAddr, [
-        ...giftValue,
-        { unit: giftCardPolicy + tokenNameHex, quantity: "1" },
-      ])
-      .txOutInlineDatumValue([
-        firstUtxo.input.txHash,
-        firstUtxo.input.outputIndex,
-        tokenNameHex,
-      ])
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(remainingUtxos)
-      .complete();
+    // The card's policy mints only in a transaction that spends the parameter UTxO
+    const tx = await this.buildTx(
+      [
+        spend.pubKey({ utxo: firstUtxo }),
+        mint.plutus({
+          script: { code: giftCardScript, version: this.languageVersion },
+          redeemer: { data: mConStr0([]) },
+          assets: { [tokenNameHex]: 1n },
+        }),
+        output({
+          address: redeemAddr,
+          value: [
+            ...giftValue,
+            { unit: giftCardPolicy + tokenNameHex, quantity: "1" },
+          ],
+          datum: {
+            type: "inline",
+            data: [
+              firstUtxo.input.txHash,
+              firstUtxo.input.outputIndex,
+              tokenNameHex,
+            ],
+          },
+        }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos: remainingUtxos } },
+    );
 
     this.tokenNameHex = tokenNameHex;
     this.paramUtxo = firstUtxo.input;
 
-    return this.mesh.txHex;
+    return tx;
   };
 
   redeemGiftCard = async (giftCardUtxo: UTxO): Promise<string> => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
 
     const inlineDatum = deserializeDatum<List>(
       giftCardUtxo.output.plutusData!,
@@ -161,26 +174,24 @@ export class MeshGiftCardContract extends MeshTxInitiator {
 
     const redeemScript = this.redeemCbor(tokenNameHex, giftCardPolicy);
 
-    await this.mesh
-      .spendingPlutusScript(this.languageVersion)
-      .txIn(...utxoToTxIn(giftCardUtxo))
-      .spendingReferenceTxInInlineDatumPresent()
-      .spendingReferenceTxInRedeemerValue("")
-      .txInScript(redeemScript)
-      .mintPlutusScript(this.languageVersion)
-      .mint("-1", giftCardPolicy, tokenNameHex)
-      .mintingScript(giftCardScript)
-      .mintRedeemerValue(mConStr1([]))
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
-    return this.mesh.txHex;
+    // The gift goes to the change address; the card's token is burnt
+    return this.buildTx(
+      [
+        spend.plutus({
+          utxo: giftCardUtxo,
+          script: { code: redeemScript, version: this.languageVersion },
+          redeemer: { data: "" },
+          datum: "inline",
+        }),
+        mint.plutus({
+          script: { code: giftCardScript, version: this.languageVersion },
+          redeemer: { data: mConStr1([]) },
+          assets: { [tokenNameHex]: -1n },
+        }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   getUtxoByTxHash = async (txHash: string): Promise<UTxO | undefined> => {

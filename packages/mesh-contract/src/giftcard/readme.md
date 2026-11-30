@@ -13,26 +13,21 @@ There are 2 actions (or endpoints) available to interact with this smart contrac
 
 ## Usage
 
-To initialize the escrow, we need to initialize a provider, MeshTxBuilder and MeshGiftCardContract.
+To initialize the gift card contract, we need to initialize a provider, a TxBuilder on the contract's network and MeshGiftCardContract.
 
 ```
-import { BlockfrostProvider, MeshTxBuilder } from '@meshsdk/core';
-import { MeshGiftCardContract } from '@meshsdk/contracts';
+import { BlockfrostProvider, TxBuilder } from '@meshsdk/core';
+import { MeshGiftCardContract } from '@meshsdk/contract';
 import { useWallet } from '@meshsdk/react';
 
 const { connected, wallet } = useWallet();
 
 const provider = new BlockfrostProvider(APIKEY);
 
-const meshTxBuilder = new MeshTxBuilder({
-  fetcher: provider,
-  submitter: provider,
-});
+const builder = new TxBuilder({ network: 'preprod', provider });
 
 const contract = new MeshGiftCardContract({
-  mesh: meshTxBuilder,
-  fetcher: provider,
+  builder,
   wallet: wallet,
-  networkId: 0,
 });
 ```

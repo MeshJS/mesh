@@ -1,17 +1,14 @@
-import {
-  BuiltinByteString,
-  ConStr0,
-  Integer,
-  mConStr0,
-  SLOT_CONFIG_NETWORK,
-  unixTimeToEnclosingSlot,
-} from "@meshsdk/common";
+import { BuiltinByteString, ConStr0, Integer, mConStr0 } from "@meshsdk/common";
 import {
   Asset,
+  collateral,
   deserializeAddress,
   deserializeDatum,
+  guard,
+  output,
+  spend,
   UTxO,
-  utxoToTxIn,
+  validity,
 } from "@meshsdk/core";
 import { applyParamsToScript } from "@meshsdk/core-cst";
 
@@ -53,25 +50,29 @@ export class MeshVestingContract extends MeshTxInitiator {
     const { pubKeyHash: beneficiaryPubKeyHash } =
       deserializeAddress(beneficiary);
 
-    await this.mesh
-      .txOut(this.scriptAddress, amount)
-      .txOutInlineDatumValue(
-        mConStr0([
-          lockUntilTimeStampMs,
-          ownerPubKeyHash,
-          beneficiaryPubKeyHash,
-        ]),
-      )
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
-    return this.mesh.txHex;
+    return this.buildTx(
+      output({
+        address: this.scriptAddress,
+        value: amount,
+        datum: {
+          type: "inline",
+          data: mConStr0([
+            lockUntilTimeStampMs,
+            ownerPubKeyHash,
+            beneficiaryPubKeyHash,
+          ]),
+        },
+      }),
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   withdrawFund = async (vestingUtxo: UTxO): Promise<string> => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
-    const { input: collateralInput, output: collateralOutput } = collateral;
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
 
     const { pubKeyHash } = deserializeAddress(walletAddress);
 
@@ -79,33 +80,26 @@ export class MeshVestingContract extends MeshTxInitiator {
       vestingUtxo.output.plutusData!,
     );
 
-    const invalidBefore =
-      unixTimeToEnclosingSlot(
-        Math.min(Number(datum.fields[0].int), Date.now() - 15000),
-        this.networkId === 0
-          ? SLOT_CONFIG_NETWORK.preprod
-          : SLOT_CONFIG_NETWORK.mainnet,
-      ) + 1;
+    // Valid from just after the lock time once that is more than 15 s past, else from 15 s
+    // ago: the beneficiary needs a lower bound after the lock time, the owner none
+    const validFrom =
+      Math.min(Number(datum.fields[0].int), Date.now() - 15000) + 1;
 
-    await this.mesh
-      .spendingPlutusScript(this.languageVersion)
-      .txIn(...utxoToTxIn(vestingUtxo))
-      .spendingReferenceTxInInlineDatumPresent()
-      .spendingReferenceTxInRedeemerValue("")
-      .txInScript(this.scriptCbor)
-      .txOut(walletAddress, [])
-      .txInCollateral(
-        collateralInput.txHash,
-        collateralInput.outputIndex,
-        collateralOutput.amount,
-        collateralOutput.address,
-      )
-      .invalidBefore(invalidBefore)
-      .requiredSignerHash(pubKeyHash)
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
-    return this.mesh.txHex;
+    return this.buildTx(
+      [
+        spend.plutus({
+          utxo: vestingUtxo,
+          script: { code: this.scriptCbor, version: this.languageVersion },
+          redeemer: { data: "" },
+          datum: "inline",
+        }),
+        output({ address: walletAddress, value: [] }),
+        collateral({ utxo: walletCollateral }),
+        validity({ from: validFrom }),
+        guard.pubKey({ keyHash: pubKeyHash }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   getUtxoByTxHash = async (txHash: string): Promise<UTxO | undefined> => {

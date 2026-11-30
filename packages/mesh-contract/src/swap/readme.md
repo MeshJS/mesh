@@ -12,26 +12,21 @@ There are 2 actions (or endpoints) available to interact with this smart contrac
 
 ## Usage
 
-To initialize the swap, we need to initialize a provider, MeshTxBuilder and MeshSwapContract.
+To initialize the swap, we need to initialize a provider, a TxBuilder on the contract's network and MeshSwapContract.
 
 ```typescript
-import { MeshSwapContract } from "@meshsdk/contracts";
-import { BlockfrostProvider, MeshTxBuilder } from "@meshsdk/core";
+import { MeshSwapContract } from "@meshsdk/contract";
+import { BlockfrostProvider, TxBuilder } from "@meshsdk/core";
 import { useWallet } from "@meshsdk/react";
 
 const { connected, wallet } = useWallet();
 
 const provider = new BlockfrostProvider(APIKEY);
 
-const meshTxBuilder = new MeshTxBuilder({
-  fetcher: provider,
-  submitter: provider,
-});
+const builder = new TxBuilder({ network: "preprod", provider });
 
 const contract = new MeshSwapContract({
-  mesh: meshTxBuilder,
-  fetcher: provider,
+  builder,
   wallet: wallet,
-  networkId: 0,
 });
 ```

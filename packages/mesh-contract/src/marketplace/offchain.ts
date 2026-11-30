@@ -14,13 +14,14 @@ import {
   tokenName,
 } from "@meshsdk/common";
 import {
+  collateral,
   deserializeAddress,
   deserializeDatum,
-  Quantity,
+  guard,
+  output,
   serializeAddressObj,
-  Unit,
+  spend,
   UTxO,
-  utxoToTxIn,
 } from "@meshsdk/core";
 import { applyParamsToScript } from "@meshsdk/core-cst";
 
@@ -102,114 +103,109 @@ export class MeshMarketplaceContract extends MeshTxInitiator {
   listAsset = async (asset: string, price: number) => {
     const { utxos, walletAddress } = await this.getWalletInfoForTx();
 
-    const assetMap = new Map<Unit, Quantity>();
-    assetMap.set(asset, "1");
-
     const tokenForSale = [{ unit: asset, quantity: "1" }];
     const outputDatum = marketplaceDatum(walletAddress, price, asset);
 
-    await this.mesh
-      .txOut(this.scriptAddress, tokenForSale)
-      .txOutInlineDatumValue(outputDatum, "JSON")
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
-
-    return this.mesh.txHex;
+    return this.buildTx(
+      output({
+        address: this.scriptAddress,
+        value: tokenForSale,
+        datum: {
+          type: "inline",
+          data: { type: "JSON", content: outputDatum },
+        },
+      }),
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   delistAsset = async (marketplaceUtxo: UTxO) => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
 
-    await this.mesh
-      .spendingPlutusScript(this.languageVersion)
-      .txIn(...utxoToTxIn(marketplaceUtxo))
-      .spendingReferenceTxInInlineDatumPresent()
-      .spendingReferenceTxInRedeemerValue(mConStr1([]))
-      .txInScript(this.scriptCbor)
-      .changeAddress(walletAddress)
-      .requiredSignerHash(deserializeAddress(walletAddress).pubKeyHash)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
-
-    return this.mesh.txHex;
+    return this.buildTx(
+      [
+        spend.plutus({
+          utxo: marketplaceUtxo,
+          script: { code: this.scriptCbor, version: this.languageVersion },
+          redeemer: { data: mConStr1([]) },
+          datum: "inline",
+        }),
+        guard.pubKey({ keyHash: deserializeAddress(walletAddress).pubKeyHash }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   purchaseAsset = async (marketplaceUtxo: UTxO) => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
 
     const inputDatum = deserializeDatum<MarketplaceDatum>(
       marketplaceUtxo.output.plutusData!,
     );
+    // The datum's integers are read as bigints
+    const price = Number(inputDatum.fields[1].int);
 
     const inputLovelace = marketplaceUtxo.output.amount.find(
       (a) => a.unit === "lovelace",
     )!.quantity;
 
-    const tx = this.mesh
-      .spendingPlutusScript(this.languageVersion)
-      .txIn(...utxoToTxIn(marketplaceUtxo))
-      .spendingReferenceTxInInlineDatumPresent()
-      .spendingReferenceTxInRedeemerValue(mConStr0([]))
-      .txInScript(this.scriptCbor)
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos);
-
-    let ownerToReceiveLovelace =
-      ((inputDatum.fields[1].int as number) * this.feePercentageBasisPoint) /
-      10000;
+    let ownerToReceiveLovelace = (price * this.feePercentageBasisPoint) / 10000;
     if (this.feePercentageBasisPoint > 0 && ownerToReceiveLovelace < 1000000) {
       ownerToReceiveLovelace = 1000000;
     }
 
-    if (ownerToReceiveLovelace > 0) {
-      const ownerToReceive = [
-        {
-          unit: "lovelace",
-          quantity: Math.ceil(ownerToReceiveLovelace).toString(),
-        },
-      ];
-      tx.txOut(this.ownerAddress, ownerToReceive);
-    }
+    const sellerToReceiveLovelace = price + Number(inputLovelace);
 
-    const sellerToReceiveLovelace =
-      (inputDatum.fields[1].int as number) + Number(inputLovelace);
-
-    if (sellerToReceiveLovelace > 0) {
-      const sellerAddress = serializeAddressObj(
-        inputDatum.fields[0],
-        this.networkId,
-      );
-      const sellerToReceive = [
-        {
-          unit: "lovelace",
-          quantity: sellerToReceiveLovelace.toString(),
-        },
-      ];
-      tx.txOut(sellerAddress, sellerToReceive);
-    }
-    await tx.complete();
-
-    return this.mesh.txHex;
+    return this.buildTx(
+      [
+        spend.plutus({
+          utxo: marketplaceUtxo,
+          script: { code: this.scriptCbor, version: this.languageVersion },
+          redeemer: { data: mConStr0([]) },
+          datum: "inline",
+        }),
+        collateral({ utxo: walletCollateral }),
+        // The owner's fee, then the seller's proceeds
+        ownerToReceiveLovelace > 0 &&
+          output({
+            address: this.ownerAddress,
+            value: [
+              {
+                unit: "lovelace",
+                quantity: Math.ceil(ownerToReceiveLovelace).toString(),
+              },
+            ],
+          }),
+        sellerToReceiveLovelace > 0 &&
+          output({
+            address: serializeAddressObj(inputDatum.fields[0], this.networkId),
+            value: [
+              {
+                unit: "lovelace",
+                quantity: sellerToReceiveLovelace.toString(),
+              },
+            ],
+          }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   relistAsset = async (marketplaceUtxo: UTxO, newPrice: number) => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
     const inputAsset = marketplaceUtxo.output.amount.find(
       (a) => a.unit !== "lovelace",
     )!.unit;
@@ -217,26 +213,27 @@ export class MeshMarketplaceContract extends MeshTxInitiator {
     const tokenForSale = [{ unit: inputAsset, quantity: "1" }];
     const outputDatum = marketplaceDatum(walletAddress, newPrice, inputAsset);
 
-    await this.mesh
-      .spendingPlutusScript(this.languageVersion)
-      .txIn(...utxoToTxIn(marketplaceUtxo))
-      .spendingReferenceTxInInlineDatumPresent()
-      .spendingReferenceTxInRedeemerValue(mConStr1([]))
-      .txInScript(this.scriptCbor)
-      .txOut(this.scriptAddress, tokenForSale)
-      .txOutInlineDatumValue(outputDatum, "JSON")
-      .changeAddress(walletAddress)
-      .requiredSignerHash(deserializeAddress(walletAddress).pubKeyHash)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
-
-    return this.mesh.txHex;
+    return this.buildTx(
+      [
+        spend.plutus({
+          utxo: marketplaceUtxo,
+          script: { code: this.scriptCbor, version: this.languageVersion },
+          redeemer: { data: mConStr1([]) },
+          datum: "inline",
+        }),
+        output({
+          address: this.scriptAddress,
+          value: tokenForSale,
+          datum: {
+            type: "inline",
+            data: { type: "JSON", content: outputDatum },
+          },
+        }),
+        guard.pubKey({ keyHash: deserializeAddress(walletAddress).pubKeyHash }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   getUtxoByTxHash = async (txHash: string): Promise<UTxO | undefined> => {

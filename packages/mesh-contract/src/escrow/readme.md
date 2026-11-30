@@ -15,26 +15,21 @@ There are 4 actions available to interact with this smart contract:
 
 ## Usage
 
-To initialize the escrow, we need to initialize a provider, MeshTxBuilder and MeshEscrowContract.
+To initialize the escrow, we need to initialize a provider, a TxBuilder on the contract's network and MeshEscrowContract.
 
 ```
-import { BlockfrostProvider, MeshTxBuilder } from '@meshsdk/core';
-import { MeshEscrowContract } from '@meshsdk/contracts';
+import { BlockfrostProvider, TxBuilder } from '@meshsdk/core';
+import { MeshEscrowContract } from '@meshsdk/contract';
 import { useWallet } from '@meshsdk/react';
 
 const { connected, wallet } = useWallet();
 
 const provider = new BlockfrostProvider(APIKEY);
 
-const meshTxBuilder = new MeshTxBuilder({
-  fetcher: provider,
-  submitter: provider,
-});
+const builder = new TxBuilder({ network: 'preprod', provider });
 
 const contract = new MeshEscrowContract({
-  mesh: meshTxBuilder,
-  fetcher: provider,
+  builder,
   wallet: wallet,
-  networkId: 0,
 });
 ```

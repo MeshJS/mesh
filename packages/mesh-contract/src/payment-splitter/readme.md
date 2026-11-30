@@ -11,28 +11,26 @@ There are 2 actions (or endpoints) available to interact with this smart contrac
 
 ## Usage
 
-To initialize the payment splitter, we need to initialize a provider, MeshTxBuilder and MeshPaymentSplitterContract.
+To initialize the payment splitter, we need to initialize a provider, a TxBuilder and MeshPaymentSplitterContract.
 
 ```typescript
-import { MeshPaymentSplitterContract } from "@meshsdk/contracts";
-import { BlockfrostProvider, MeshTxBuilder } from "@meshsdk/core";
+import { MeshPaymentSplitterContract } from "@meshsdk/contract";
+import { BlockfrostProvider, TxBuilder } from "@meshsdk/core";
 import { useWallet } from "@meshsdk/react";
 
 const { connected, wallet } = useWallet();
 
 const provider = new BlockfrostProvider(APIKEY);
 
-const meshTxBuilder = new MeshTxBuilder({
-  fetcher: provider,
-  submitter: provider,
+const builder = new TxBuilder({
+  network: "preprod",
+  provider: provider,
 });
 
 const contract = new MeshPaymentSplitterContract(
   {
-    mesh: meshTxBuilder,
-    fetcher: provider,
+    builder: builder,
     wallet: wallet,
-    networkId: 0,
   },
   [
     "addr_test1vpg334d6skwu6xxq0r4lqrnsjd5293n8s3d80em60kf6guc7afx8k",

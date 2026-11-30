@@ -1,19 +1,25 @@
 import {
+  collateral,
   Data,
   deserializeAddress,
   ForgeScript,
+  guard,
   mConStr,
   mConStr0,
   mConStr1,
+  metadata,
+  mint,
   mOutputReference,
   mScriptAddress,
   NativeScript,
+  output,
+  referenceInput,
   resolveScriptHash,
   serializeNativeScript,
+  spend,
   stringToHex,
   toUTF8,
   UTxO,
-  utxoToTxIn,
 } from "@meshsdk/core";
 import {
   applyParamsToScript,
@@ -43,18 +49,15 @@ import {
  *
  * @example
  * ```typescript
- *  const meshTxBuilder = new MeshTxBuilder({
- *   fetcher: provider, // one of the Providers
- *   submitter: provider,
- *   verbose: true,
+ * const builder = new TxBuilder({
+ *   network: "preprod",
+ *   provider, // one of the Providers
  * });
  *
  * const contract = new MeshContentOwnershipContract(
  *   {
- *     mesh: meshTxBuilder,
- *     fetcher: provider,
+ *     builder,
  *     wallet: wallet,
- *     networkId: 0,
  *   },
  *   {
  *     operationAddress: operationAddress, // the address of the app owner, where most of the actions should be signed by the spending key of this address
@@ -176,8 +179,11 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
    * ```
    */
   mintOneTimeMintingPolicy = async () => {
-    const { utxos, collateral, walletAddress } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      collateral: walletCollateral,
+      walletAddress,
+    } = await this.getWalletInfoForTx();
     if (utxos?.length <= 0) {
       throw new Error("No UTxOs found");
     }
@@ -188,24 +194,20 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
       paramUtxo.input.outputIndex,
     );
     const paramScript = applyParamsToScript(script, [param]);
-    const policyId = resolveScriptHash(paramScript, "V3");
     const tokenName = "";
 
-    const txHex = await this.mesh
-      .txIn(...utxoToTxIn(paramUtxo))
-      .mintPlutusScriptV3()
-      .mint("1", policyId, tokenName)
-      .mintingScript(paramScript)
-      .mintRedeemerValue(mConStr0([]))
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
+    const txHex = await this.buildTx(
+      [
+        spend.pubKey({ utxo: paramUtxo }),
+        mint.plutus({
+          script: { code: paramScript, version: "V3" },
+          redeemer: { data: mConStr0([]) },
+          assets: { [tokenName]: 1n },
+        }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
 
     this.scriptInfo = getScriptInfo(
       paramUtxo.input,
@@ -239,14 +241,14 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
   setupOracleUtxo = async () => {
     const { utxos, walletAddress } = await this.getWalletInfoForTx();
     const datumValue = this.getOracleDatum(0, 0);
-    const txHex = await this.mesh
-      .txOut(this.scriptInfo.oracleValidator.address, [
-        { unit: this.scriptInfo.oracleNFT.hash + "", quantity: "1" },
-      ])
-      .txOutInlineDatumValue(datumValue)
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
+    const txHex = await this.buildTx(
+      output({
+        address: this.scriptInfo.oracleValidator.address,
+        value: { [this.scriptInfo.oracleNFT.hash]: 1n },
+        datum: { type: "inline", data: datumValue },
+      }),
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
     return txHex;
   };
 
@@ -281,12 +283,17 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
   sendRefScriptOnchain = async (scriptIndex: ScriptIndex) => {
     const { utxos, walletAddress } = await this.getWalletInfoForTx();
     const { scriptAddress } = this.getOwnerNativeScript();
-    const txHex = await this.mesh
-      .txOut(scriptAddress, [])
-      .txOutReferenceScript(getScriptCbor(this.paramUtxo, scriptIndex))
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
+    const txHex = await this.buildTx(
+      output({
+        address: scriptAddress,
+        value: {},
+        scriptRef: {
+          code: getScriptCbor(this.paramUtxo, scriptIndex),
+          version: "V3",
+        },
+      }),
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
     return txHex;
   };
 
@@ -311,15 +318,19 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
    * ```
    */
   createContentRegistry = async () => {
-    const { utxos, collateral, walletAddress } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      collateral: walletCollateral,
+      walletAddress,
+    } = await this.getWalletInfoForTx();
     const scriptUtxo = await this.fetcher!.fetchAddressUTxOs(
       this.scriptInfo.oracleValidator.address,
       this.scriptInfo.oracleNFT.hash,
     );
     const currentOracleDatum = await this.getCurrentOracleDatum(scriptUtxo);
-    const contentNumber = currentOracleDatum.fields[4].int as number;
-    const ownershipNumber = currentOracleDatum.fields[7].int as number;
+    // The datum's integers are read as bigints
+    const contentNumber = Number(currentOracleDatum.fields[4].int);
+    const ownershipNumber = Number(currentOracleDatum.fields[7].int);
     const contentTokenName = stringToHex(`Registry (${contentNumber})`);
     const oracleDatumValue = this.getOracleDatum(
       contentNumber + 1,
@@ -328,41 +339,39 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
     console.log("Oracle Datum", oracleDatumValue);
     console.log("this.refScriptUtxos", this.refScriptUtxos);
 
-    const txHex = await this.mesh
-      .spendingPlutusScriptV3()
-      .txIn(...utxoToTxIn(scriptUtxo[0]!))
-      .txInInlineDatumPresent()
-      .txInRedeemerValue(mConStr0([]))
-      .txInScript(this.scriptInfo.oracleValidator.cbor)
-      .txOut(this.scriptInfo.oracleValidator.address, [
-        { unit: this.scriptInfo.oracleNFT.hash + "", quantity: "1" },
-      ])
-      .txOutInlineDatumValue(oracleDatumValue)
-      .txOut(this.scriptInfo.contentRegistry.address, [
-        {
-          unit: this.scriptInfo.contentRefToken.hash + contentTokenName,
-          quantity: "1",
-        },
-      ])
-      .txOutInlineDatumValue(mConStr0([0, []]))
-      .mintPlutusScriptV3()
-      .mint("1", this.scriptInfo.contentRefToken.hash, contentTokenName)
-      .mintTxInReference(
-        this.refScriptUtxos.contentRefToken.txHash,
-        this.refScriptUtxos.contentRefToken.outputIndex,
-        (this.scriptInfo.contentRefToken.cbor.length / 2).toString(),
-        this.scriptInfo.contentRefToken.hash,
-      )
-      .mintRedeemerValue(mConStr0([]))
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
+    const txHex = await this.buildTx(
+      [
+        spend.plutus({
+          utxo: scriptUtxo[0]!,
+          script: { code: this.scriptInfo.oracleValidator.cbor, version: "V3" },
+          redeemer: { data: mConStr0([]) },
+          datum: "inline",
+        }),
+        output({
+          address: this.scriptInfo.oracleValidator.address,
+          value: { [this.scriptInfo.oracleNFT.hash]: 1n },
+          datum: { type: "inline", data: oracleDatumValue },
+        }),
+        output({
+          address: this.scriptInfo.contentRegistry.address,
+          value: {
+            [this.scriptInfo.contentRefToken.hash + contentTokenName]: 1n,
+          },
+          datum: { type: "inline", data: mConStr0([0, []]) },
+        }),
+        mint.plutus({
+          script: {
+            reference: this.refScriptUtxos.contentRefToken,
+            version: "V3",
+          },
+          policyId: this.scriptInfo.contentRefToken.hash,
+          redeemer: { data: mConStr0([]) },
+          assets: { [contentTokenName]: 1n },
+        }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
 
     return txHex;
   };
@@ -388,15 +397,19 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
    * ```
    */
   createOwnershipRegistry = async () => {
-    const { utxos, collateral, walletAddress } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      collateral: walletCollateral,
+      walletAddress,
+    } = await this.getWalletInfoForTx();
     const scriptUtxo = await this.fetcher!.fetchAddressUTxOs(
       this.scriptInfo.oracleValidator.address,
       this.scriptInfo.oracleNFT.hash,
     );
     const currentOracleDatum = await this.getCurrentOracleDatum(scriptUtxo);
-    const contentNumber = currentOracleDatum.fields[4].int as number;
-    const ownershipNumber = currentOracleDatum.fields[7].int as number;
+    // The datum's integers are read as bigints
+    const contentNumber = Number(currentOracleDatum.fields[4].int);
+    const ownershipNumber = Number(currentOracleDatum.fields[7].int);
     const ownershipTokenName = stringToHex(`Registry (${ownershipNumber})`);
     const oracleDatumValue = this.getOracleDatum(
       contentNumber,
@@ -404,41 +417,39 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
     );
     console.log("Oracle Datum", oracleDatumValue);
 
-    const txHex = await this.mesh
-      .spendingPlutusScriptV3()
-      .txIn(...utxoToTxIn(scriptUtxo[0]!))
-      .txInInlineDatumPresent()
-      .txInRedeemerValue(mConStr1([]))
-      .txInScript(this.scriptInfo.oracleValidator.cbor)
-      .txOut(this.scriptInfo.oracleValidator.address, [
-        { unit: this.scriptInfo.oracleNFT.hash + "", quantity: "1" },
-      ])
-      .txOutInlineDatumValue(oracleDatumValue)
-      .txOut(this.scriptInfo.ownershipRegistry.address, [
-        {
-          unit: this.scriptInfo.ownershipRefToken.hash + ownershipTokenName,
-          quantity: "1",
-        },
-      ])
-      .txOutInlineDatumValue(mConStr0([0, []]))
-      .mintPlutusScriptV3()
-      .mint("1", this.scriptInfo.ownershipRefToken.hash, ownershipTokenName)
-      .mintTxInReference(
-        this.refScriptUtxos.ownershipRefToken.txHash,
-        this.refScriptUtxos.ownershipRefToken.outputIndex,
-        (this.scriptInfo.ownershipRefToken.cbor.length / 2).toString(),
-        this.scriptInfo.ownershipRefToken.hash,
-      )
-      .mintRedeemerValue(mConStr0([]))
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
+    const txHex = await this.buildTx(
+      [
+        spend.plutus({
+          utxo: scriptUtxo[0]!,
+          script: { code: this.scriptInfo.oracleValidator.cbor, version: "V3" },
+          redeemer: { data: mConStr1([]) },
+          datum: "inline",
+        }),
+        output({
+          address: this.scriptInfo.oracleValidator.address,
+          value: { [this.scriptInfo.oracleNFT.hash]: 1n },
+          datum: { type: "inline", data: oracleDatumValue },
+        }),
+        output({
+          address: this.scriptInfo.ownershipRegistry.address,
+          value: {
+            [this.scriptInfo.ownershipRefToken.hash + ownershipTokenName]: 1n,
+          },
+          datum: { type: "inline", data: mConStr0([0, []]) },
+        }),
+        mint.plutus({
+          script: {
+            reference: this.refScriptUtxos.ownershipRefToken,
+            version: "V3",
+          },
+          policyId: this.scriptInfo.ownershipRefToken.hash,
+          redeemer: { data: mConStr0([]) },
+          assets: { [ownershipTokenName]: 1n },
+        }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
 
     return txHex;
   };
@@ -508,15 +519,17 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
 
     const policyId = resolveScriptHash(forgingScript);
     const tokenNameHex = stringToHex(tokenName);
-    const metadata = { [policyId]: { [tokenName]: { ...tokenMetadata } } };
+    const assetMetadata = {
+      [policyId]: { [tokenName]: { ...tokenMetadata } },
+    };
 
-    const txHex = await this.mesh
-      .mint("1", policyId, tokenNameHex)
-      .mintingScript(forgingScript)
-      .metadataValue(721, metadata)
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
+    const txHex = await this.buildTx(
+      [
+        mint.native({ script: forgingScript, assets: { [tokenNameHex]: 1n } }),
+        metadata({ metadataLabel: 721n, value: assetMetadata }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
 
     return txHex;
   };
@@ -533,8 +546,11 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
     contentHashHex: string,
     registryNumber = 0,
   ) => {
-    const { utxos, collateral, walletAddress } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      collateral: walletCollateral,
+      walletAddress,
+    } = await this.getWalletInfoForTx();
     const registryName = stringToHex(`Registry (${registryNumber})`);
     const oracleUtxo: UTxO[] = await this.fetcher!.fetchAddressUTxOs(
       this.scriptInfo.oracleValidator.address,
@@ -548,8 +564,6 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
       this.scriptInfo.ownershipRegistry.address,
       this.scriptInfo.ownershipRefToken.hash + registryName,
     );
-    const { txHash: oracleTxHash, outputIndex: oracleTxId } =
-      oracleUtxo[0]!.input;
 
     const ownerAssetClass: [string, string] = [
       ownerAssetHex.slice(0, 56),
@@ -564,51 +578,45 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
       ownerAssetClass,
     );
 
-    const txHex = await this.mesh
-      .spendingPlutusScriptV3()
-      .txIn(...utxoToTxIn(contentUtxo[0]!))
-      .txInInlineDatumPresent()
-      .txInRedeemerValue(mConStr(0, [contentHashHex, ownerAssetClass]))
-      .spendingTxInReference(
-        this.refScriptUtxos.contentRegistry.txHash,
-        this.refScriptUtxos.contentRegistry.outputIndex,
-        (this.scriptInfo.contentRegistry.cbor.length / 2).toString(),
-        this.scriptInfo.contentRegistry.hash,
-      )
-      .txOut(this.scriptInfo.contentRegistry.address, [
-        {
-          unit: this.scriptInfo.contentRefToken.hash + registryName,
-          quantity: "1",
-        },
-      ])
-      .txOutInlineDatumValue(newContentRegistry)
-      .spendingPlutusScriptV3()
-      .txIn(...utxoToTxIn(ownershipUtxo[0]!))
-      .txInInlineDatumPresent()
-      .txInRedeemerValue(mConStr(0, []))
-      .spendingTxInReference(
-        this.refScriptUtxos.ownershipRegistry.txHash,
-        this.refScriptUtxos.ownershipRegistry.outputIndex,
-        (this.scriptInfo.ownershipRegistry.cbor.length / 2).toString(),
-        this.scriptInfo.ownershipRegistry.hash,
-      )
-      .txOut(this.scriptInfo.ownershipRegistry.address, [
-        {
-          unit: this.scriptInfo.ownershipRefToken.hash + registryName,
-          quantity: "1",
-        },
-      ])
-      .txOutInlineDatumValue(newOwnershipRegistry)
-      .readOnlyTxInReference(oracleTxHash, oracleTxId)
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
+    const txHex = await this.buildTx(
+      [
+        spend.plutus({
+          utxo: contentUtxo[0]!,
+          script: {
+            reference: this.refScriptUtxos.contentRegistry,
+            scriptHash: this.scriptInfo.contentRegistry.hash,
+            version: "V3",
+          },
+          redeemer: { data: mConStr(0, [contentHashHex, ownerAssetClass]) },
+          datum: "inline",
+        }),
+        output({
+          address: this.scriptInfo.contentRegistry.address,
+          value: { [this.scriptInfo.contentRefToken.hash + registryName]: 1n },
+          datum: { type: "inline", data: newContentRegistry },
+        }),
+        spend.plutus({
+          utxo: ownershipUtxo[0]!,
+          script: {
+            reference: this.refScriptUtxos.ownershipRegistry,
+            scriptHash: this.scriptInfo.ownershipRegistry.hash,
+            version: "V3",
+          },
+          redeemer: { data: mConStr(0, []) },
+          datum: "inline",
+        }),
+        output({
+          address: this.scriptInfo.ownershipRegistry.address,
+          value: {
+            [this.scriptInfo.ownershipRefToken.hash + registryName]: 1n,
+          },
+          datum: { type: "inline", data: newOwnershipRegistry },
+        }),
+        referenceInput({ utxo: oracleUtxo[0]! }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
 
     return txHex;
   };
@@ -644,8 +652,11 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
     newContentHashHex,
     contentNumber,
   }: UpdateContent) => {
-    const { utxos, collateral, walletAddress } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      collateral: walletCollateral,
+      walletAddress,
+    } = await this.getWalletInfoForTx();
     const registryTokenNameHex = stringToHex(`Registry (${registryNumber})`);
     const [oracle, content, ownership] =
       await this.getScriptUtxos(registryNumber);
@@ -655,41 +666,33 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
       newContentHashHex,
     );
 
-    await this.mesh
-      .txIn(...utxoToTxIn(ownerTokenUtxo))
-      .spendingPlutusScriptV3()
-      .txIn(...utxoToTxIn(content!))
-      .txInInlineDatumPresent()
-      .txInRedeemerValue(mConStr(1, [newContentHashHex, contentNumber]))
-      .spendingTxInReference(
-        this.refScriptUtxos.contentRegistry.txHash,
-        this.refScriptUtxos.contentRegistry.outputIndex,
-        (this.scriptInfo.contentRegistry.cbor.length / 2).toString(),
-        this.scriptInfo.contentRegistry.hash,
-      )
-      .txOut(this.scriptInfo.contentRegistry.address, [
-        {
-          unit: this.scriptInfo.contentRefToken.hash + registryTokenNameHex,
-          quantity: "1",
-        },
-      ])
-      .txOutInlineDatumValue(newContentRegistry)
-      .readOnlyTxInReference(oracle!.input.txHash, oracle!.input.outputIndex)
-      .readOnlyTxInReference(
-        ownership!.input.txHash,
-        ownership!.input.outputIndex,
-      )
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
-    const txBody = this.mesh.completeSigning();
-    return txBody;
+    const txHex = await this.buildTx(
+      [
+        spend.pubKey({ utxo: ownerTokenUtxo }),
+        spend.plutus({
+          utxo: content!,
+          script: {
+            reference: this.refScriptUtxos.contentRegistry,
+            scriptHash: this.scriptInfo.contentRegistry.hash,
+            version: "V3",
+          },
+          redeemer: { data: mConStr(1, [newContentHashHex, contentNumber]) },
+          datum: "inline",
+        }),
+        output({
+          address: this.scriptInfo.contentRegistry.address,
+          value: {
+            [this.scriptInfo.contentRefToken.hash + registryTokenNameHex]: 1n,
+          },
+          datum: { type: "inline", data: newContentRegistry },
+        }),
+        referenceInput({ utxo: oracle! }),
+        referenceInput({ utxo: ownership! }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
+    return txHex;
   };
 
   transferContent = async ({
@@ -698,8 +701,11 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
     newOwnerAssetHex,
     contentNumber,
   }: TransferContent) => {
-    const { utxos, collateral, walletAddress } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      collateral: walletCollateral,
+      walletAddress,
+    } = await this.getWalletInfoForTx();
     const registryTokenNameHex = stringToHex(`Registry (${registryNumber})`);
     const [oracle, ownership] = await this.getScriptUtxos(registryNumber, [
       "oracle",
@@ -715,44 +721,42 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
       newOwnerAssetClass,
     );
 
-    await this.mesh
-      .txIn(...utxoToTxIn(ownerTokenUtxo))
-      .spendingPlutusScriptV3()
-      .txIn(...utxoToTxIn(ownership!))
-      .txInInlineDatumPresent()
-      .txInRedeemerValue(mConStr(1, [newOwnerAssetClass, contentNumber]))
-      .spendingTxInReference(
-        this.refScriptUtxos.ownershipRegistry.txHash,
-        this.refScriptUtxos.ownershipRegistry.outputIndex,
-        (this.scriptInfo.ownershipRegistry.cbor.length / 2).toString(),
-        this.scriptInfo.ownershipRegistry.hash,
-      )
-      .txOut(this.scriptInfo.ownershipRegistry.address, [
-        {
-          unit: this.scriptInfo.ownershipRefToken.hash + registryTokenNameHex,
-          quantity: "1",
-        },
-      ])
-      .txOutInlineDatumValue(newOwnershipRegistry)
-      .readOnlyTxInReference(oracle!.input.txHash, oracle!.input.outputIndex)
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
-    const txBody = this.mesh.completeSigning();
-    return txBody;
+    const txHex = await this.buildTx(
+      [
+        spend.pubKey({ utxo: ownerTokenUtxo }),
+        spend.plutus({
+          utxo: ownership!,
+          script: {
+            reference: this.refScriptUtxos.ownershipRegistry,
+            scriptHash: this.scriptInfo.ownershipRegistry.hash,
+            version: "V3",
+          },
+          redeemer: { data: mConStr(1, [newOwnerAssetClass, contentNumber]) },
+          datum: "inline",
+        }),
+        output({
+          address: this.scriptInfo.ownershipRegistry.address,
+          value: {
+            [this.scriptInfo.ownershipRefToken.hash + registryTokenNameHex]: 1n,
+          },
+          datum: { type: "inline", data: newOwnershipRegistry },
+        }),
+        referenceInput({ utxo: oracle! }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
+    return txHex;
   };
 
   // Admin
 
   stopContentRegistry = async (registryNumber: number) => {
-    const { utxos, collateral, walletAddress } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      collateral: walletCollateral,
+      walletAddress,
+    } = await this.getWalletInfoForTx();
     const registryTokenNameHex = stringToHex(`Registry (${registryNumber})`);
     const scriptUtxos = await this.fetcher!.fetchAddressUTxOs(
       this.scriptInfo.contentRegistry.address,
@@ -762,42 +766,40 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
       this.scriptInfo.oracleValidator.address,
       this.scriptInfo.oracleNFT.hash,
     );
-    const { txHash: oracleTxHash, outputIndex: oracleTxId } =
-      oracleUtxo[0]!.input;
 
-    const txHex = await this.mesh
-      .spendingPlutusScriptV3()
-      .txIn(...utxoToTxIn(scriptUtxos[0]!))
-      .txInInlineDatumPresent()
-      .txInRedeemerValue(mConStr(2, []))
-      .txInScript(this.scriptInfo.contentRegistry.cbor)
-      .mintPlutusScriptV2()
-      .mint("-1", this.scriptInfo.contentRefToken.hash, registryTokenNameHex)
-      .mintTxInReference(
-        this.refScriptUtxos.contentRefToken.txHash,
-        this.refScriptUtxos.contentRefToken.outputIndex,
-        (this.scriptInfo.contentRefToken.cbor.length / 2).toString(),
-        this.scriptInfo.contentRefToken.hash,
-      )
-      .mintRedeemerValue(mConStr1([]))
-      .readOnlyTxInReference(oracleTxHash, oracleTxId)
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .requiredSignerHash(this.opsKey)
-      .selectUtxosFrom(utxos)
-      .complete();
+    const txHex = await this.buildTx(
+      [
+        spend.plutus({
+          utxo: scriptUtxos[0]!,
+          script: { code: this.scriptInfo.contentRegistry.cbor, version: "V3" },
+          redeemer: { data: mConStr(2, []) },
+          datum: "inline",
+        }),
+        mint.plutus({
+          script: {
+            reference: this.refScriptUtxos.contentRefToken,
+            version: "V3",
+          },
+          policyId: this.scriptInfo.contentRefToken.hash,
+          redeemer: { data: mConStr1([]) },
+          assets: { [registryTokenNameHex]: -1n },
+        }),
+        referenceInput({ utxo: oracleUtxo[0]! }),
+        guard.pubKey({ keyHash: this.opsKey }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
 
     return txHex;
   };
 
   stopOwnershipRegistry = async (registryNumber: number) => {
-    const { utxos, collateral, walletAddress } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      collateral: walletCollateral,
+      walletAddress,
+    } = await this.getWalletInfoForTx();
     const registryTokenNameHex = stringToHex(`Registry (${registryNumber})`);
     const scriptUtxos = await this.fetcher!.fetchAddressUTxOs(
       this.scriptInfo.ownershipRegistry.address,
@@ -807,69 +809,68 @@ export class MeshContentOwnershipContract extends MeshTxInitiator {
       this.scriptInfo.oracleValidator.address,
       this.scriptInfo.oracleNFT.hash,
     );
-    const { txHash: oracleTxHash, outputIndex: oracleTxId } =
-      oracleUtxo[0]!.input;
 
-    const txHex = await this.mesh
-      .spendingPlutusScriptV3()
-      .txIn(...utxoToTxIn(scriptUtxos[0]!))
-      .txInInlineDatumPresent()
-      .txInRedeemerValue(mConStr(2, []))
-      .txInScript(this.scriptInfo.ownershipRegistry.cbor)
-      .mintPlutusScriptV2()
-      .mint("-1", this.scriptInfo.ownershipRefToken.hash, registryTokenNameHex)
-      .mintTxInReference(
-        this.refScriptUtxos.ownershipRefToken.txHash,
-        this.refScriptUtxos.ownershipRefToken.outputIndex,
-        (this.scriptInfo.ownershipRefToken.cbor.length / 2).toString(),
-        this.scriptInfo.ownershipRefToken.hash,
-      )
-      .mintRedeemerValue(mConStr1([]))
-      .readOnlyTxInReference(oracleTxHash, oracleTxId)
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .requiredSignerHash(this.opsKey)
-      .selectUtxosFrom(utxos)
-      .complete();
+    const txHex = await this.buildTx(
+      [
+        spend.plutus({
+          utxo: scriptUtxos[0]!,
+          script: {
+            code: this.scriptInfo.ownershipRegistry.cbor,
+            version: "V3",
+          },
+          redeemer: { data: mConStr(2, []) },
+          datum: "inline",
+        }),
+        mint.plutus({
+          script: {
+            reference: this.refScriptUtxos.ownershipRefToken,
+            version: "V3",
+          },
+          policyId: this.scriptInfo.ownershipRefToken.hash,
+          redeemer: { data: mConStr1([]) },
+          assets: { [registryTokenNameHex]: -1n },
+        }),
+        referenceInput({ utxo: oracleUtxo[0]! }),
+        guard.pubKey({ keyHash: this.opsKey }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
 
     return txHex;
   };
 
   stopOracle = async (txInHash: string, txInId: number) => {
-    const { utxos, collateral, walletAddress } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      collateral: walletCollateral,
+      walletAddress,
+    } = await this.getWalletInfoForTx();
 
     const oracleUtxo = await this.fetcher!.fetchAddressUTxOs(
       this.scriptInfo.oracleValidator.address,
       this.scriptInfo.oracleNFT.hash,
     );
-    const txHex = await this.mesh
-      .txIn(txInHash, txInId)
-      .spendingPlutusScriptV3()
-      .txIn(...utxoToTxIn(oracleUtxo[0]!))
-      .txInInlineDatumPresent()
-      .txInRedeemerValue(mConStr(3, []))
-      .txInScript(this.scriptInfo.oracleValidator.cbor)
-      .mintPlutusScriptV2()
-      .mint("-1", this.scriptInfo.oracleNFT.hash, "")
-      .mintingScript(this.scriptInfo.oracleNFT.cbor)
-      .mintRedeemerValue(mConStr1([]))
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .requiredSignerHash(this.opsKey)
-      .requiredSignerHash(this.opsKey)
-      .selectUtxosFrom(utxos)
-      .complete();
+    const txHex = await this.buildTx(
+      [
+        spend.pubKey({ utxo: { txHash: txInHash, outputIndex: txInId } }),
+        spend.plutus({
+          utxo: oracleUtxo[0]!,
+          script: { code: this.scriptInfo.oracleValidator.cbor, version: "V3" },
+          redeemer: { data: mConStr(3, []) },
+          datum: "inline",
+        }),
+        // The one-time minting policy is a Plutus V3 script
+        mint.plutus({
+          script: { code: this.scriptInfo.oracleNFT.cbor, version: "V3" },
+          redeemer: { data: mConStr1([]) },
+          assets: { "": -1n },
+        }),
+        guard.pubKey({ keyHash: this.opsKey }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
 
     return txHex;
   };

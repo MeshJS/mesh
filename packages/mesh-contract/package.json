@@ -28,8 +28,9 @@
     "test": "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js"
   },
   "devDependencies": {
+    "@cardananium/cquisitor-lib": "0.1.0-beta.68",
     "@meshsdk/configs": "*",
-    "@meshsdk/scalus-emulator": "1.9.2",
+    "@meshsdk/tx-emulator": "1.9.2",
     "eslint": "^8.57.0",
     "tsup": "^8.0.2",
     "typescript": "^5.3.3"

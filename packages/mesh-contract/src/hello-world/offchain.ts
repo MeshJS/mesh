@@ -1,13 +1,16 @@
 import {
   Asset,
   BuiltinByteString,
+  collateral,
   ConStr0,
   deserializeAddress,
+  guard,
   Integer,
   mConStr0,
+  output,
+  spend,
   stringToHex,
   UTxO,
-  utxoToTxIn,
 } from "@meshsdk/core";
 import { applyParamsToScript } from "@meshsdk/core-cst";
 
@@ -43,38 +46,37 @@ export class MeshHelloWorldContract extends MeshTxInitiator {
 
     const signerHash = deserializeAddress(walletAddress).pubKeyHash;
 
-    await this.mesh
-      .txOut(this.scriptAddress, assets)
-      .txOutDatumHashValue(mConStr0([signerHash]))
-      .changeAddress(walletAddress)
-      .selectUtxosFrom(utxos)
-      .complete();
-    return this.mesh.txHex;
+    return this.buildTx(
+      output({
+        address: this.scriptAddress,
+        value: assets,
+        datum: { type: "hash", data: mConStr0([signerHash]) },
+      }),
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   unlockAsset = async (scriptUtxo: UTxO, message: string): Promise<string> => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
     const signerHash = deserializeAddress(walletAddress).pubKeyHash;
 
-    await this.mesh
-      .spendingPlutusScript(this.languageVersion)
-      .txIn(...utxoToTxIn(scriptUtxo))
-      .txInScript(this.scriptCbor)
-      .txInRedeemerValue(mConStr0([stringToHex(message)]))
-      .txInDatumValue(mConStr0([signerHash]))
-      .requiredSignerHash(signerHash)
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
-
-    return this.mesh.txHex;
+    return this.buildTx(
+      [
+        spend.plutus({
+          utxo: scriptUtxo,
+          script: { code: this.scriptCbor, version: this.languageVersion },
+          redeemer: { data: mConStr0([stringToHex(message)]) },
+          datum: { data: mConStr0([signerHash]) },
+        }),
+        guard.pubKey({ keyHash: signerHash }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   getUtxoByTxHash = async (txHash: string): Promise<UTxO | undefined> => {

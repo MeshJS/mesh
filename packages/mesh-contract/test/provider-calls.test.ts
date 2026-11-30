@@ -1,6 +1,7 @@
-import { MeshHelloWorldContract } from "@meshsdk/contract";
-import { MeshTxBuilder, MeshWallet } from "@meshsdk/core";
-import { ScalusEmulator } from "@meshsdk/scalus-emulator";
+import { MeshWallet, TxBuilder } from "@meshsdk/core";
+import { TxEmulator } from "@meshsdk/tx-emulator";
+
+import { MeshHelloWorldContract } from "../src";
 
 /** Wraps a provider so every method call is counted */
 const countCalls = <T extends object>(target: T) => {
@@ -20,29 +21,10 @@ const countCalls = <T extends object>(target: T) => {
 
 describe("Contract provider calls", () => {
   it("hello world unlock fetches nothing the app or the wallet already has", async () => {
-    const signer = new MeshWallet({
-      networkId: 0,
-      key: { type: "mnemonic", words: Array(24).fill("solution") },
+    const emulator = await TxEmulator.create({
+      validator: "cquisitor",
+      network: "preprod",
     });
-    await signer.init();
-    const address = await signer.getChangeAddress();
-    const emulator = await ScalusEmulator.create([
-      {
-        input: { txHash: "0".repeat(64), outputIndex: 0 },
-        output: {
-          address,
-          amount: [{ unit: "lovelace", quantity: "10000000000" }],
-        },
-      },
-      {
-        input: { txHash: "1".repeat(64), outputIndex: 0 },
-        output: {
-          address,
-          amount: [{ unit: "lovelace", quantity: "5000000" }],
-        },
-      },
-    ]);
-    const params = await emulator.fetchProtocolParameters();
     const { provider, calls } = countCalls(emulator);
     const wallet = new MeshWallet({
       networkId: 0,
@@ -51,37 +33,33 @@ describe("Contract provider calls", () => {
       key: { type: "mnemonic", words: Array(24).fill("solution") },
     });
     await wallet.init();
-    // A fresh builder per transaction, as the contract does not reset it
-    const contract = () =>
-      new MeshHelloWorldContract({
-        mesh: new MeshTxBuilder({
-          fetcher: provider,
-          submitter: provider,
-          evaluator: provider,
-          params,
-        }),
-        fetcher: provider,
-        wallet,
-        networkId: 0,
-      });
+    const address = await wallet.getChangeAddress();
+    emulator.fund(address, { lovelace: 10_000_000_000n });
+    emulator.fund(address, { lovelace: 5_000_000n });
+    // One contract for both transactions: a build leaves nothing behind in the builder
+    const contract = new MeshHelloWorldContract({
+      builder: new TxBuilder({ network: "preprod", provider }),
+      wallet,
+    });
 
-    const lockTx = await contract().lockAsset([
+    const lockTx = await contract.lockAsset([
       { unit: "lovelace", quantity: "10000000" },
     ]);
     const lockTxHash = await wallet.submitTx(await wallet.signTx(lockTx));
     for (const method of Object.keys(calls)) delete calls[method];
 
-    const unlocker = contract();
-    const scriptUtxo = await unlocker.getUtxoByTxHash(lockTxHash);
-    const unlockTx = await unlocker.unlockAsset(scriptUtxo!, "Hello, World!");
+    const scriptUtxo = await contract.getUtxoByTxHash(lockTxHash);
+    const unlockTx = await contract.unlockAsset(scriptUtxo!, "Hello, World!");
     await wallet.submitTx(await wallet.signTx(unlockTx, true));
 
-    // The app looks the locked UTxO up once; the builder reuses it
-    expect(calls.fetchUTxOs).toBe(1);
-    // Wallet UTxOs and collateral come from one request
-    expect(calls.fetchAddressUTxOs).toBe(1);
-    // The lock tx runs no script and reads no cost models; the unlock reads them once
-    expect(calls.fetchCostModels).toBe(1);
-    expect(calls.submitTx).toBe(1);
+    expect(calls).toEqual({
+      // The app looks the locked UTxO up once; the builder takes it as given
+      fetchUTxOs: 1,
+      // Wallet UTxOs and collateral come from one request
+      fetchAddressUTxOs: 1,
+      // The lock tx runs no script and reads no cost models; the unlock reads them once
+      fetchCostModels: 1,
+      submitTx: 1,
+    });
   });
 });
