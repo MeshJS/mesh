@@ -1,6 +1,6 @@
 {
   "name": "@meshsdk/contract",
-  "version": "1.9.2",
+  "version": "2.0.0",
   "description": "List of open-source smart contracts, complete with documentation, live demos, and end-to-end source code. https://meshjs.dev/smart-contracts",
   "main": "./dist/index.cjs",
   "browser": "./dist/index.js",
@@ -36,8 +36,8 @@
     "typescript": "^5.3.3"
   },
   "dependencies": {
-    "@meshsdk/common": "1.9.2",
-    "@meshsdk/core": "1.9.2"
+    "@meshsdk/common": "2.0.0",
+    "@meshsdk/core": "2.0.0"
   },
   "prettier": "@meshsdk/configs/prettier",
   "publishConfig": {
