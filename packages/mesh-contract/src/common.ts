@@ -1,26 +1,61 @@
 import {
-  BrowserWallet,
+  BuildOptions,
   CachedFetcher,
   IFetcher,
   IWallet,
   LanguageVersion,
   MeshTxBuilder,
-  MeshWallet,
+  PartsInput,
   serializePlutusScript,
+  TxBuilder,
   UTxO,
 } from "@meshsdk/core";
 
 export type MeshTxInitiatorInput = {
-  mesh: MeshTxBuilder;
+  /**
+   * The builder the contract builds its transactions with: their network, and the provider
+   * that protocol parameters, cost models and UTxOs are read from. One builder serves any
+   * number of contracts and transactions.
+   */
+  builder?: TxBuilder;
+  /**
+   * @deprecated Give `builder`. Taken when no `builder` is given: the contract then builds with
+   * a `TxBuilder` on `fetcher` (else this builder's fetcher), on mainnet for `networkId` 1, on
+   * preview when the provider says it serves preview, and on preprod otherwise, evaluating
+   * with this builder's evaluator when it has one. Nothing is built on the `MeshTxBuilder`
+   * itself.
+   */
+  mesh?: MeshTxBuilder;
+  /** Where the contract looks UTxOs up; by default the provider of `builder` */
   fetcher?: IFetcher;
   wallet?: IWallet;
+  /**
+   * The network id of addresses: 1 for mainnet, 0 for a test network. Taken from `builder`
+   * when one is given; a different value is an error.
+   */
   networkId?: number;
   stakeCredential?: string;
   version?: number;
 };
 
+/**
+ * The network of the builder made for the deprecated `mesh` input: mainnet for network id 1,
+ * preview when the provider says it serves preview, preprod otherwise
+ */
+const legacyNetwork = (
+  networkId: number,
+  provider: IFetcher | undefined,
+): "mainnet" | "preprod" | "preview" => {
+  if (networkId === 1) return "mainnet";
+  const stated = (provider as { network?: unknown } | undefined)?.network;
+  return stated === "preview" ? "preview" : "preprod";
+};
+
 export class MeshTxInitiator {
-  mesh: MeshTxBuilder;
+  /** The builder every transaction of the contract is built with */
+  builder: TxBuilder;
+  /** @deprecated The `MeshTxBuilder` given as `mesh`, if any; the contract does not build on it */
+  mesh?: MeshTxBuilder;
   fetcher?: IFetcher;
   wallet?: IWallet;
   stakeCredential?: string;
@@ -29,29 +64,45 @@ export class MeshTxInitiator {
   languageVersion: LanguageVersion = "V2";
 
   constructor({
+    builder,
     mesh,
     fetcher,
     wallet,
-    networkId = 0,
+    networkId,
     stakeCredential = "c08f0294ead5ab7ae0ce5471dd487007919297ba95230af22f25e575",
     version = 2,
   }: MeshTxInitiatorInput) {
+    if (builder) {
+      const { name, networkId: builderNetworkId } = builder.network;
+      if (networkId !== undefined && networkId !== builderNetworkId) {
+        throw new Error(
+          `networkId ${networkId} does not match the builder's network ${name}, whose network id is ${builderNetworkId}`,
+        );
+      }
+      this.builder = builder;
+      this.networkId = builderNetworkId;
+    } else if (mesh) {
+      this.networkId = networkId ?? 0;
+      const provider = fetcher ?? mesh.fetcher;
+      this.builder = new TxBuilder({
+        network: legacyNetwork(this.networkId, provider),
+        ...(provider && { provider }),
+        ...(mesh.evaluator && { evaluator: mesh.evaluator }),
+      });
+    } else {
+      throw new Error(
+        "A contract needs a builder: give `builder`, a TxBuilder on the contract's network",
+      );
+    }
     this.mesh = mesh;
-    if (fetcher) {
+
+    const source = fetcher ?? builder?.provider ?? mesh?.fetcher;
+    if (source) {
       // Shares one cache with the builder and wallet using the same fetcher
-      this.fetcher = CachedFetcher.wrap(fetcher);
+      this.fetcher = CachedFetcher.wrap(source);
     }
     if (wallet) {
       this.wallet = wallet;
-    }
-
-    this.networkId = networkId;
-    switch (this.networkId) {
-      case 1:
-        this.mesh.setNetwork("mainnet");
-        break;
-      default:
-        this.mesh.setNetwork("preprod");
     }
 
     this.version = version;
@@ -77,7 +128,28 @@ export class MeshTxInitiator {
     return address;
   };
 
+  /**
+   * Builds the parts with the contract's builder and returns the transaction, unsigned, in CBOR
+   * hex. The parts and options are those of `TxBuilder.build`.
+   */
+  protected buildTx = async (
+    parts: PartsInput,
+    options: BuildOptions,
+  ): Promise<string> => {
+    const built = await this.builder.build(parts, options);
+    return built.tx;
+  };
+
+  /**
+   * @deprecated Signs, submits and resets the `MeshTxBuilder` given as `mesh`. The contract
+   * builds with `builder` and puts nothing in it.
+   */
   protected signSubmitReset = async () => {
+    if (!this.mesh) {
+      throw new Error(
+        "signSubmitReset works on the deprecated `mesh` input, and none was given",
+      );
+    }
     const signedTx = this.mesh.completeSigning();
     const txHash = await this.mesh.submitTx(signedTx);
     this.mesh.reset();

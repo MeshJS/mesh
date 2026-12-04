@@ -368,12 +368,6 @@ export class MeshTxBuilder extends MeshTxBuilderCore {
       [DECLARED_OUTPUTS]: {
         unread: translated.unread,
         scriptSizes: translated.scriptSizes,
-        // Selection may spend a collateral input too, as it always could here
-        selectableCollateral: new Set(
-          body.collaterals.map(
-            ({ txIn }) => `${txIn.txHash.toLowerCase()}#${txIn.txIndex}`,
-          ),
-        ),
       },
     };
     const built = await builder.build(translated.parts, options);

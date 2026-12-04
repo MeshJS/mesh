@@ -1,9 +1,10 @@
-import { builtinByteString, list, PlutusScript } from "@meshsdk/common";
+import { builtinByteString, list, PlutusScript, UTxO } from "@meshsdk/common";
 import {
-  BrowserWallet,
+  collateral,
   deserializeAddress,
-  MeshWallet,
-  Transaction,
+  guard,
+  output,
+  spend,
 } from "@meshsdk/core";
 import { applyParamsToScript } from "@meshsdk/core-cst";
 
@@ -15,6 +16,11 @@ export class MeshPaymentSplitterContract extends MeshTxInitiator {
   scriptCbor: string;
   scriptAddress: string;
   payees: string[] = [];
+  /**
+   * Settles once the wallet's address has joined the payees and the script is applied with
+   * them; each transaction waits for it
+   */
+  private payeesSettled: Promise<void> = Promise.resolve();
 
   wrapPayees = (payees: string[]) =>
     list(
@@ -27,9 +33,15 @@ export class MeshPaymentSplitterContract extends MeshTxInitiator {
     super(inputs);
 
     if (inputs.wallet) {
-      inputs.wallet.getUsedAddresses().then((addresses) => {
-        this.payees = [addresses[0]!, ...payees];
-      });
+      this.payeesSettled = inputs.wallet
+        .getUsedAddresses()
+        .then((addresses) => {
+          this.payees = [addresses[0]!, ...payees];
+          this.scriptCbor = this.getScriptCbor();
+          this.scriptAddress = this.getScriptAddress(this.scriptCbor);
+        });
+      // What the wallet throws is thrown by the next transaction
+      this.payeesSettled.catch(() => undefined);
     } else {
       this.payees = payees;
       console.warn(
@@ -63,8 +75,10 @@ export class MeshPaymentSplitterContract extends MeshTxInitiator {
     if (this.wallet === null || this.wallet === undefined) {
       throw new Error("Wallet not provided");
     }
+    await this.payeesSettled;
 
-    const { walletAddress } = await this.getWalletInfoForTx();
+    const { utxos, walletAddress } = await this.getWalletInfoForTx();
+    const changeAddress = await this.wallet.getChangeAddress();
 
     const { pubKeyHash } = deserializeAddress(walletAddress);
     const datum = {
@@ -72,24 +86,25 @@ export class MeshPaymentSplitterContract extends MeshTxInitiator {
       fields: [pubKeyHash],
     };
 
-    const tx = new Transaction({ initiator: this.wallet }).sendLovelace(
-      {
+    return this.buildTx(
+      output({
         address: this.scriptAddress,
-        datum: { value: datum },
-      },
-      lovelaceAmount.toString(),
+        value: [{ unit: "lovelace", quantity: lovelaceAmount.toString() }],
+        datum: { type: "hash", data: datum },
+      }),
+      { payer: { changeAddress, utxos } },
     );
-
-    const unsignedTx = await tx.build();
-    return unsignedTx;
   };
 
   triggerPayout = async () => {
     if (this.wallet === null || this.wallet === undefined) {
       throw new Error("Wallet not provided");
     }
+    await this.payeesSettled;
 
-    const { walletAddress, collateral } = await this.getWalletInfoForTx();
+    const { utxos: walletUtxos, walletAddress } =
+      await this.getWalletInfoForTx();
+    const changeAddress = await this.wallet.getChangeAddress();
 
     const script: PlutusScript = {
       code: this.scriptCbor,
@@ -107,7 +122,7 @@ export class MeshPaymentSplitterContract extends MeshTxInitiator {
     const redeemerData = "Hello, World!";
     const redeemer = { data: { alternative: 0, fields: [redeemerData] } };
 
-    let tx = new Transaction({ initiator: this.wallet });
+    const spent: UTxO[] = [];
     let split = 0;
     for (const utxo of utxos) {
       const amount = utxo.output?.amount;
@@ -116,23 +131,31 @@ export class MeshPaymentSplitterContract extends MeshTxInitiator {
         if (lovelace) {
           split += Math.floor(Number(lovelace.quantity) / this.payees.length);
         }
-
-        tx = tx.redeemValue({
-          value: utxo,
-          script: script,
-          datum: datum,
-          redeemer: redeemer,
-        });
+        spent.push(utxo);
       }
     }
 
-    tx = tx.setCollateral([collateral]);
-    for (const payee of this.payees) {
-      tx = tx.sendLovelace(payee, split.toString());
-    }
-
-    tx = tx.setRequiredSigners([walletAddress]);
-    const unsignedTx = await tx.build();
-    return unsignedTx;
+    return this.buildTx(
+      [
+        spent.map((utxo) =>
+          spend.plutus({
+            utxo,
+            script,
+            datum: { data: datum },
+            redeemer,
+          }),
+        ),
+        // Every UTxO the wallet puts up as collateral
+        (await this.wallet.getCollateral()).map((utxo) => collateral({ utxo })),
+        this.payees.map((payee) =>
+          output({
+            address: payee,
+            value: [{ unit: "lovelace", quantity: split.toString() }],
+          }),
+        ),
+        guard.pubKey({ keyHash: pubKeyHash }),
+      ],
+      { payer: { changeAddress, utxos: walletUtxos } },
+    );
   };
 }

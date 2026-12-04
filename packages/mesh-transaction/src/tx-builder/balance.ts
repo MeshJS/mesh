@@ -73,8 +73,8 @@ export type BalanceContext = {
   /** The payer's change address, where change and, by default, the collateral return go */
   changeAddress: string;
   /**
-   * UTxOs inputs and collateral may be selected from. Those the parts read are never selected,
-   * and those named by collateral parts are never selected as inputs.
+   * UTxOs inputs and collateral may be selected from. Those the parts read are never selected;
+   * one a collateral part puts up may be selected as an input as well.
    */
   utxos: readonly Utxo[];
   /** Out refs of the UTxOs selected neither as inputs nor as collateral: a filter refused them */
@@ -98,8 +98,6 @@ export type BalanceContext = {
   sendAllTo?: string;
   /** Every UTxO known to the build, keyed by `txHash#index` */
   known: ReadonlyMap<string, Utxo>;
-  /** Out refs named by collateral parts that selection may still spend as inputs */
-  selectableCollateral?: ReadonlySet<string>;
   /**
    * Reference-script sizes stated for out refs whose UTxO the build does not know, keyed by
    * `txHash#index`: counted for the fee where no known UTxO holds a script
@@ -241,14 +239,6 @@ const readByParts = (parts: readonly TxPart[]): Set<string> => {
   return read;
 };
 
-/** The out refs a part names as collateral */
-const putUpByParts = (parts: readonly TxPart[]): Set<string> =>
-  new Set(
-    parts.flatMap((p) =>
-      p.kind === "collateral" ? [outRefString(p.input)] : [],
-    ),
-  );
-
 /** Whether a UTxO is locked by a key: a key payment credential, or a Byron address */
 export const isKeyLocked = (utxo: Utxo) => {
   const address = Address.fromString(utxo.address);
@@ -271,23 +261,21 @@ const byOutRef = (a: Utxo, b: Utxo) =>
   );
 
 /**
- * The payer's UTxOs selection may take for payment: key-locked, not spent, read or named as
- * collateral by a part, and not refused by the filter; with the count of the others, each by
- * its first reason
+ * The payer's UTxOs selection may take for payment: key-locked, not spent or read by a part, and
+ * not refused by the filter; with the count of the others, each by its first reason. One a
+ * collateral part puts up is taken as any other: the payer leaves it out, or the filter refuses
+ * it, to keep it unspent.
  */
 export const paymentPool = (
   parts: readonly TxPart[],
   utxos: readonly Utxo[],
   refused: ReadonlySet<string> = new Set(),
   spentByAfter = 0,
-  selectableCollateral: ReadonlySet<string> = new Set(),
 ): { pool: Utxo[]; counts: InsufficientFundsDetails["pool"] } => {
   const spent = new Set(
     parts.flatMap((p) => (p.kind === "spend" ? [utxoKey(p.utxo!)] : [])),
   );
   const read = readByParts(parts);
-  const putUp = putUpByParts(parts);
-  for (const key of selectableCollateral) putUp.delete(key);
   const pool: Utxo[] = [];
   const counts: InsufficientFundsDetails["pool"] = {
     // Those spent by `after` were given too, and are counted by that reason
@@ -300,8 +288,8 @@ export const paymentPool = (
   };
   for (const utxo of utxos) {
     const key = utxoKey(utxo);
-    // Already in the transaction: only given
-    if (spent.has(key) || putUp.has(key)) continue;
+    // Already an input: only given
+    if (spent.has(key)) continue;
     if (!isKeyLocked(utxo)) counts.scriptLocked++;
     else if (read.has(key)) counts.readByParts++;
     else if (refused.has(key)) counts.excludedByFilter++;
@@ -369,8 +357,8 @@ export const oversizedRoundOf = (error: unknown): OversizedRound | undefined =>
 
 /**
  * The out refs of the UTxOs a filter refuses, asking it once about each UTxO it could let be
- * selected: key-locked, not read by a part and not named as collateral. What the filter throws
- * is not caught.
+ * selected: key-locked and not read by a part, those collateral parts put up among them. What
+ * the filter throws is not caught.
  */
 export const refusedBy = (
   canSelect: (utxo: Utxo) => boolean,
@@ -378,11 +366,10 @@ export const refusedBy = (
   utxos: readonly Utxo[],
 ): Set<string> => {
   const read = readByParts(parts);
-  const putUp = putUpByParts(parts);
   const refused = new Set<string>();
   for (const utxo of utxos) {
     const key = utxoKey(utxo);
-    if (!isKeyLocked(utxo) || read.has(key) || putUp.has(key)) continue;
+    if (!isKeyLocked(utxo) || read.has(key)) continue;
     if (!canSelect(utxo)) refused.add(key);
   }
   return refused;
@@ -766,7 +753,6 @@ export const balance = (
     ctx.utxos,
     refused,
     ctx.spentByAfter,
-    ctx.selectableCollateral,
   );
   const selected: Utxo[] = [];
   const selectedKeys = new Set<string>();

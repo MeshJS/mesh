@@ -728,16 +728,17 @@ describe("TxBuilder: what INSUFFICIENT_FUNDS reports", () => {
       ],
       utxos: [oracle, spent, putUp, plain, locked],
     });
+    // The UTxO put up as collateral is selectable as any other
     expect(short.pool).toEqual({
       given: 5,
-      selectable: 1,
+      selectable: 2,
       scriptLocked: 1,
       excludedByFilter: 0,
       readByParts: 1,
       spentByAfter: 0,
     });
     // The spent UTxO counts as what the parts bring in
-    expect(short.available).toBe(ada(10));
+    expect(short.available).toBe(ada(15));
   });
 
   it("counts a fixed fee as it is, and no change the build does not need", async () => {
@@ -2058,13 +2059,20 @@ describe("TxBuilder: UTxOs left out of selection", () => {
     (built.prototype.body.reference_inputs ?? []).map(
       (i) => `${i.transaction_id}#${i.index}`,
     );
-  const build = (parts: TxPart[], utxos: Utxo[]) =>
+  const build = (
+    parts: TxPart[],
+    utxos: Utxo[],
+    canSelect?: (utxo: Utxo) => boolean,
+  ) =>
     new TxBuilder({
       network,
       costModels,
       params,
       evaluator: fakeEvaluator().evaluator,
-    }).build(parts, { payer: { changeAddress: wallet, utxos } });
+    }).build(parts, {
+      payer: { changeAddress: wallet, utxos },
+      ...(canSelect && { canSelect }),
+    });
 
   it("does not spend a UTxO a reference input reads", async () => {
     const plain = utxo(lovelace(ada(40)));
@@ -2140,17 +2148,38 @@ describe("TxBuilder: UTxOs left out of selection", () => {
     }
   });
 
-  it("does not spend a UTxO a collateral part puts up", async () => {
+  it("selects a UTxO a collateral part puts up as any other of the payer's", async () => {
     const plain = utxo(lovelace(ada(40)));
     const putUp = utxo(lovelace(ada(50)));
     const parts = () => [scriptSpend(), pay(30), collateral({ utxo: putUp })];
 
+    // The largest pays first, and stays the collateral
     const built = await build(parts(), [plain, putUp]);
     expect(built.collateral!.inputs).toEqual([putUp]);
-    expect(built.selectedInputs).toEqual([plain]);
-    expect(built.inputs).not.toContainEqual(putUp);
+    expect(built.selectedInputs).toEqual([putUp]);
 
-    await expectBuildError(build(parts(), [putUp]), "INSUFFICIENT_FUNDS");
+    const alone = await build(parts(), [putUp]);
+    expect(alone.collateral!.inputs).toEqual([putUp]);
+    expect(alone.selectedInputs).toEqual([putUp]);
+  });
+
+  it("does not spend a UTxO a collateral part puts up when the payer leaves it out or refuses it", async () => {
+    const plain = utxo(lovelace(ada(40)));
+    const putUp = utxo(lovelace(ada(50)));
+    const parts = () => [scriptSpend(), pay(30), collateral({ utxo: putUp })];
+
+    for (const built of [
+      await build(parts(), [plain]),
+      await build(
+        parts(),
+        [plain, putUp],
+        (utxo) => keyOf(utxo) !== keyOf(putUp),
+      ),
+    ]) {
+      expect(built.collateral!.inputs).toEqual([putUp]);
+      expect(built.selectedInputs).toEqual([plain]);
+      expect(built.inputs).not.toContainEqual(putUp);
+    }
   });
 
   it("spends a collateral UTxO that a spend part names too", async () => {

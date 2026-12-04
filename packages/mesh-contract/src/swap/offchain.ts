@@ -12,10 +12,13 @@ import {
   Value,
 } from "@meshsdk/common";
 import {
+  collateral,
   deserializeAddress,
   deserializeDatum,
+  guard,
+  output,
   serializeAddressObj,
-  utxoToTxIn,
+  spend,
 } from "@meshsdk/core";
 import { applyParamsToScript } from "@meshsdk/core-cst";
 
@@ -48,8 +51,11 @@ export class MeshSwapContract extends MeshTxInitiator {
     toProvide: Asset[],
     toReceive: Asset[],
   ): Promise<string> => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
     const { pubKeyHash, stakeCredentialHash } =
       deserializeAddress(walletAddress);
     const swapDatum: SwapDatum = conStr0([
@@ -58,25 +64,25 @@ export class MeshSwapContract extends MeshTxInitiator {
       value(toReceive),
     ]);
 
-    await this.mesh
-      .txOut(this.scriptAddress, toProvide)
-      .txOutInlineDatumValue(swapDatum, "JSON")
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
-
-    return this.mesh.txHex;
+    return this.buildTx(
+      [
+        output({
+          address: this.scriptAddress,
+          value: toProvide,
+          datum: { type: "inline", data: { type: "JSON", content: swapDatum } },
+        }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   acceptSwap = async (swapUtxo: UTxO): Promise<string> => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
     const inlineDatum = deserializeDatum<SwapDatum>(
       swapUtxo.output.plutusData!,
     );
@@ -86,31 +92,30 @@ export class MeshSwapContract extends MeshTxInitiator {
     );
     const initiatorToReceive = inlineDatum.fields[2];
 
-    await this.mesh
-      .spendingPlutusScript(this.languageVersion)
-      .txIn(...utxoToTxIn(swapUtxo))
-      .spendingReferenceTxInInlineDatumPresent()
-      .spendingReferenceTxInRedeemerValue(mConStr1([]))
-      .txInScript(this.scriptCbor)
-      .txOut(
-        initiatorAddress,
-        MeshValue.fromValue(initiatorToReceive).toAssets(),
-      )
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(utxos)
-      .complete();
-    return this.mesh.txHex;
+    return this.buildTx(
+      [
+        spend.plutus({
+          utxo: swapUtxo,
+          script: { code: this.scriptCbor, version: this.languageVersion },
+          redeemer: { data: mConStr1([]) },
+          datum: "inline",
+        }),
+        output({
+          address: initiatorAddress,
+          value: MeshValue.fromValue(initiatorToReceive).toAssets(),
+        }),
+        collateral({ utxo: walletCollateral }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   cancelSwap = async (swapUtxo: UTxO): Promise<string> => {
-    const { utxos, walletAddress, collateral } =
-      await this.getWalletInfoForTx();
+    const {
+      utxos,
+      walletAddress,
+      collateral: walletCollateral,
+    } = await this.getWalletInfoForTx();
     const inlineDatum = deserializeDatum<SwapDatum>(
       swapUtxo.output.plutusData!,
     );
@@ -118,23 +123,22 @@ export class MeshSwapContract extends MeshTxInitiator {
       inlineDatum.fields[0],
       this.networkId,
     );
-    await this.mesh
-      .spendingPlutusScript(this.languageVersion)
-      .txIn(...utxoToTxIn(swapUtxo))
-      .spendingReferenceTxInInlineDatumPresent()
-      .spendingReferenceTxInRedeemerValue(mConStr0([]))
-      .txInScript(this.scriptCbor)
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .requiredSignerHash(deserializeAddress(initiatorAddress).pubKeyHash)
-      .selectUtxosFrom(utxos)
-      .complete();
-    return this.mesh.txHex;
+
+    return this.buildTx(
+      [
+        spend.plutus({
+          utxo: swapUtxo,
+          script: { code: this.scriptCbor, version: this.languageVersion },
+          redeemer: { data: mConStr0([]) },
+          datum: "inline",
+        }),
+        collateral({ utxo: walletCollateral }),
+        guard.pubKey({
+          keyHash: deserializeAddress(initiatorAddress).pubKeyHash,
+        }),
+      ],
+      { payer: { changeAddress: walletAddress, utxos } },
+    );
   };
 
   getUtxoByTxHash = async (txHash: string): Promise<UTxO | undefined> => {
