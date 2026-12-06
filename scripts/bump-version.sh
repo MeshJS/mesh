@@ -27,20 +27,15 @@ for FILE in "${FILES[@]}"; do
     sed -i '' -e "s/\"version\": \".*\"/\"version\": \"$VERSION\"/" "$FILE"
 
     # Update @meshsdk dependencies to the latest version
-    sed -i '' -e "s/\"@meshsdk\/bitcoin\": \".*\"/\"@meshsdk\/bitcoin\": \"$VERSION\"/" "$FILE"
-    sed -i '' -e "s/\"@meshsdk\/hydra\": \".*\"/\"@meshsdk\/hydra\": \"$VERSION\"/" "$FILE"
     sed -i '' -e "s/\"@meshsdk\/common\": \".*\"/\"@meshsdk\/common\": \"$VERSION\"/" "$FILE"
     sed -i '' -e "s/\"@meshsdk\/contract\": \".*\"/\"@meshsdk\/contract\": \"$VERSION\"/" "$FILE"
     sed -i '' -e "s/\"@meshsdk\/core\": \".*\"/\"@meshsdk\/core\": \"$VERSION\"/" "$FILE"
     sed -i '' -e "s/\"@meshsdk\/core-cst\": \".*\"/\"@meshsdk\/core-cst\": \"$VERSION\"/" "$FILE"
-    sed -i '' -e "s/\"@meshsdk\/react\": \".*\"/\"@meshsdk\/react\": \"$VERSION\"/" "$FILE"
-    sed -i '' -e "s/\"@meshsdk\/svelte\": \".*\"/\"@meshsdk\/svelte\": \"$VERSION\"/" "$FILE"
     sed -i '' -e "s/\"@meshsdk\/transaction\": \".*\"/\"@meshsdk\/transaction\": \"$VERSION\"/" "$FILE"
     sed -i '' -e "s/\"@meshsdk\/scalus-emulator\": \".*\"/\"@meshsdk\/scalus-emulator\": \"$VERSION\"/" "$FILE"
+    sed -i '' -e "s/\"@meshsdk\/tx-emulator\": \".*\"/\"@meshsdk\/tx-emulator\": \"$VERSION\"/" "$FILE"
     sed -i '' -e "s/\"@meshsdk\/wallet\": \".*\"/\"@meshsdk\/wallet\": \"$VERSION\"/" "$FILE"
-    sed -i '' -e "s/\"@meshsdk\/midnight-setup\": \".*\"/\"@meshsdk\/midnight-setup\": \"$VERSION\"/" "$FILE"
-    sed -i '' -e "s/\"@meshsdk\/midnight-contracts-wizard\": \".*\"/\"@meshsdk\/midnight-contracts-wizard\": \"$VERSION\"/" "$FILE"
- 
+
     echo "Updated version in $FILE"
   else
     echo "File not found: $FILE"
