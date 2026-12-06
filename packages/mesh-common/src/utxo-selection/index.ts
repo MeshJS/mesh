@@ -50,11 +50,16 @@ export class UtxoSelection {
 
   largestFirstMultiAsset(requiredAssets: Map<Unit, Quantity>, inputs: UTxO[]) {
     const lovelaceAmount = requiredAssets.get("lovelace") ?? "0";
-    requiredAssets.set(
+    const requiredAssetsWithThreshold = new Map(requiredAssets);
+    requiredAssetsWithThreshold.set(
       "lovelace",
       (BigInt(lovelaceAmount) + BigInt(this.threshold)).toString(),
     );
-    return largestFirstMultiAsset(requiredAssets, inputs, this.includeTxFees);
+    return largestFirstMultiAsset(
+      requiredAssetsWithThreshold,
+      inputs,
+      this.includeTxFees,
+    );
   }
 
   experimental(requiredAssets: Map<Unit, Quantity>, inputs: UTxO[]) {
