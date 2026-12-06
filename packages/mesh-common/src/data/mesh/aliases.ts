@@ -111,7 +111,8 @@ export const mTuple = <T extends any[]>(...args: T): MTuple<T> => args;
  * @returns The Mesh Data Option object
  */
 export const mOption = <T extends Data>(value?: T): MOption<T> => {
-  if (value) {
+  // 0, 0n and "" are valid data so only a missing value is None
+  if (value !== undefined && value !== null) {
     return mSome(value);
   }
   return mNone();
