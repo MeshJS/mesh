@@ -1,6 +1,6 @@
 {
   "name": "@meshsdk/contract",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "List of open-source smart contracts, complete with documentation, live demos, and end-to-end source code. https://meshjs.dev/smart-contracts",
   "main": "./dist/index.cjs",
   "browser": "./dist/index.js",
@@ -30,14 +30,14 @@
   "devDependencies": {
     "@cardananium/cquisitor-lib": "0.1.0-beta.68",
     "@meshsdk/configs": "*",
-    "@meshsdk/tx-emulator": "1.9.2",
+    "@meshsdk/tx-emulator": "2.0.1",
     "eslint": "^8.57.0",
     "tsup": "^8.0.2",
     "typescript": "^5.3.3"
   },
   "dependencies": {
-    "@meshsdk/common": "2.0.0",
-    "@meshsdk/core": "2.0.0"
+    "@meshsdk/common": "2.0.1",
+    "@meshsdk/core": "2.0.1"
   },
   "prettier": "@meshsdk/configs/prettier",
   "publishConfig": {
