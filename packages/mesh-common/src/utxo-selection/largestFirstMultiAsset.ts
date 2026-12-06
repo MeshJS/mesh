@@ -23,9 +23,10 @@ export const largestFirstMultiAsset = (
     ? BigNum.new(lovelace).checkedAdd(txFees).toString()
     : lovelace;
 
-  requestedOutputSet.set("lovelace", quantity);
+  const outputSet = new Map(requestedOutputSet);
+  outputSet.set("lovelace", quantity);
 
-  const selection = selectValue(sortedMultiAssetUTxOs, requestedOutputSet);
+  const selection = selectValue(sortedMultiAssetUTxOs, outputSet);
 
   return selection;
 };
