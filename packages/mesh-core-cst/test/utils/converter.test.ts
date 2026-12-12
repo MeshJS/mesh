@@ -1,5 +1,11 @@
-import { PlutusScript } from "@meshsdk/common";
-import { fromScriptRef } from "@meshsdk/core-cst";
+import { PlutusScript, UTxO } from "@meshsdk/common";
+import {
+  cborMapToUtxos,
+  Crypto,
+  fromScriptRef,
+  HexBlob,
+  utxosToCborMap,
+} from "@meshsdk/core-cst";
 
 describe("fromScriptRef", () => {
   // it("with native script cbor should return correct NativeScript", () => {});
@@ -14,4 +20,57 @@ describe("fromScriptRef", () => {
   });
   // it("with V3 script cbor should return correct PlutusScript", () => {});
   // it("with invalid script cbor should return undefined", () => {});
+});
+
+describe("cborMapToUtxos", () => {
+  const address =
+    "addr_test1qpvx0sacufuypa2k4sngk7q40zc5c4npl337uusdh64kv0uafhxhu32dys6pvn6wlw8dav6cmp4pmtv7cc3yel9uu0nq93swx9";
+
+  /** Inline datums whose bytes a datum written anew from its value would not keep: 0, dropped
+   * as no datum at all, 0 written in two bytes, 1 written as a big number, bytes written in a
+   * chunk, and -(2^64) - 1, which a tag 3 read as -n makes -(2^64) */
+  const DATUMS = ["00", "1800", "c24101", "5f41aaff", "c349010000000000000000"];
+
+  const blake = (hex: string) =>
+    Crypto.blake2b.hash(HexBlob(hex), 32).toString();
+
+  it("keeps the bytes of each inline datum as written, with the hash of those bytes", () => {
+    const utxos: UTxO[] = DATUMS.map((plutusData, outputIndex) => ({
+      input: { txHash: "11".repeat(32), outputIndex },
+      output: {
+        address,
+        amount: [{ unit: "lovelace", quantity: "2000000" }],
+        plutusData,
+      },
+    }));
+    const read = cborMapToUtxos([utxosToCborMap(utxos)]);
+    expect(
+      read.map(({ output }) => [output.plutusData, output.dataHash]),
+    ).toEqual(DATUMS.map((datum) => [datum, blake(datum)]));
+    // The rest as given
+    expect(
+      read.map(({ input, output }) => [input, output.address, output.amount]),
+    ).toEqual(
+      utxos.map(({ input, output }) => [input, output.address, output.amount]),
+    );
+  });
+
+  it("keeps the bytes of a native script reference as written", () => {
+    // A time lock with its slot, 1000, in four bytes, and `any` of a list of indefinite length,
+    // each written anew as 820082051903e8 and 8200820280
+    const scriptRefs = ["820082051a000003e8", "820082029fff"];
+    const utxos: UTxO[] = scriptRefs.map((scriptRef, outputIndex) => ({
+      input: { txHash: "22".repeat(32), outputIndex },
+      output: {
+        address,
+        amount: [{ unit: "lovelace", quantity: "2000000" }],
+        scriptRef,
+      },
+    }));
+    expect(
+      cborMapToUtxos([utxosToCborMap(utxos)]).map(
+        ({ output }) => output.scriptRef,
+      ),
+    ).toEqual(scriptRefs);
+  });
 });

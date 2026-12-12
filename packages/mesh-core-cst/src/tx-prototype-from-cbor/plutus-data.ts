@@ -37,6 +37,12 @@ const compactAlternative = (head: string): bigint => {
   return alternative;
 };
 
+/** The unsigned integer of the big-endian `bytes`; no bytes at all are 0 */
+const unsignedOf = (bytes: Uint8Array): bigint => {
+  const hex = Buffer.from(bytes).toString("hex");
+  return hex === "" ? 0n : BigInt(`0x${hex}`);
+};
+
 /** The offset of the reader in `cbor`, the hex it reads */
 const offsetIn = (cbor: string, reader: CborReader): number =>
   cbor.length / 2 - reader.getBytesRemaining();
@@ -53,8 +59,9 @@ const readList = (reader: CborReader, cbor: string): PlutusDataPrototype[] => {
 
 /** The Plutus data item the reader of `cbor` is at, in the prototype shape, read from the bytes
  * in their order: a map keeps every pair it is written with, a repeated key with each of its
- * values, and no key is looked up. An integer written as a big number is read by the value
- * decoder. A tag is judged as the reader gives it, the way the value decoder judges it. */
+ * values, and no key is looked up. An integer written as a big number is the unsigned integer n
+ * of its bytes, joined when written in chunks: n for tag 2 and -1 - n for tag 3. A tag is judged
+ * as the reader gives it, the way the value decoder judges it. */
 const readPrototype = (reader: CborReader, cbor: string): PlutusDataPrototype => {
   switch (reader.peekState()) {
     case CborReaderState.UnsignedInteger:
@@ -76,8 +83,12 @@ const readPrototype = (reader: CborReader, cbor: string): PlutusDataPrototype =>
     case CborReaderState.Tag: {
       const tag: number = reader.peekTag();
       if (tag === CborTag.UnsignedBigNum || tag === CborTag.NegativeBigNum) {
-        const data = PlutusData.fromCbor(HexBlob.fromBytes(reader.readEncodedValue()));
-        return { type: "INTEGER", value: data.asInteger()! };
+        reader.readTag();
+        const n = unsignedOf(reader.readByteString());
+        return {
+          type: "INTEGER",
+          value: tag === CborTag.UnsignedBigNum ? n : -1n - n,
+        };
       }
       const start = offsetIn(cbor, reader);
       reader.readTag();

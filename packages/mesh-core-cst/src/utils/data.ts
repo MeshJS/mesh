@@ -1,15 +1,81 @@
 import { HexBlob } from "@cardano-sdk/util";
+import JSONBig from "json-bigint";
 
-import { BuilderData, Data, toBytes } from "@meshsdk/common";
+import {
+  BuilderData,
+  Data,
+  PlutusDataPrototype,
+  toBytes,
+} from "@meshsdk/common";
 
+import { plutusDataToPrototype } from "../tx-prototype-from-cbor/plutus-data";
 import {
   ConstrPlutusData,
   DatumHash,
   PlutusData,
-  PlutusDataKind,
   PlutusList,
   PlutusMap,
 } from "../types";
+
+/** Mesh data given as `{ pairs }`: a map written as its key-value pairs, in their order */
+const isPairsData = (data: object): data is { pairs: Array<[Data, Data]> } =>
+  "pairs" in data;
+
+const PAIRS_MESSAGE =
+  "Malformed pairs in Mesh data, expected an array of pairs, each an array of a key and a value";
+
+/** Reads JSON text with every integer exact. A number written in more than 15 characters is read
+ * as a bigint when it is plain digits, with a minus sign or without, and is refused when it has a
+ * fraction or an exponent. A number written in at most 15 characters is read as a JavaScript
+ * number, which `parseJsonText` refuses unless it is a safe integer: plain digits, and a fraction
+ * or exponent form whose value is a safe integer, such as 1e3, are read exactly, and an exponent
+ * form past 2^53, such as 1e23, is refused. The one inexact case is a fraction too small for a
+ * JavaScript number, such as 1e-400, which is read as 0, as JSON.parse reads it. A number of
+ * about 1.8 × 10^308 or more, or as far below zero, is refused in any form. An object that
+ * repeats a key, or has a key holding `__proto__`, is refused. The parser takes a few forms JSON
+ * does not allow: leading zeros, a point with no digit after it and a minus sign with a point
+ * right after it (-.5), read as their value, and
+ * control characters as whitespace or in strings. The key `constructor` of Plutus data in the
+ * JSON form is kept, which the parser refuses by default */
+const exactJson = JSONBig({
+  strict: true,
+  useNativeBigInt: true,
+  constructorAction: "preserve",
+});
+
+const INEXACT_JSON_INTEGER =
+  "Malformed JSON text of Plutus data, an integer cannot be read exactly from the form it is written in: write it out in plain digits";
+
+/** Refuses each JavaScript number in what the parser read that is not a safe integer: an
+ * integer past 2^53 in an exponent form such as 1e23 is read as the nearest JavaScript number,
+ * which may be another integer, and a number with a fraction is no integer at all */
+const refuseInexactNumbers = (value: unknown): void => {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new Error(INEXACT_JSON_INTEGER);
+  } else if (typeof value === "object" && value !== null) {
+    for (const item of Object.values(value)) refuseInexactNumbers(item);
+  }
+};
+
+/** JSON text as an object, every integer in it exact (`exactJson`); malformed text is a
+ * `SyntaxError`, and a number that cannot be read exactly as an integer is refused */
+const parseJsonText = (text: string): object => {
+  let parsed: unknown;
+  try {
+    parsed = exactJson.parse(text);
+  } catch (error) {
+    // BigInt refuses a number of more than 15 characters with a fraction or an exponent
+    if (error instanceof SyntaxError) throw new Error(INEXACT_JSON_INTEGER);
+    if (error instanceof Error) throw error;
+    // The parser throws a plain object for malformed text, not an Error
+    const message = (error as { message?: unknown } | null)?.message;
+    throw new SyntaxError(
+      typeof message === "string" ? message : "Malformed JSON text",
+    );
+  }
+  refuseInexactNumbers(parsed);
+  return parsed as object;
+};
 
 export const toPlutusData = (data: Data): PlutusData => {
   const toPlutusList = (data: Data[]) => {
@@ -36,6 +102,23 @@ export const toPlutusData = (data: Data): PlutusData => {
         data.forEach((value, key) => {
           plutusMap.insert(toPlutusData(key), toPlutusData(value));
         });
+        return PlutusData.newMap(plutusMap);
+      } else if (isPairsData(data)) {
+        if (!Array.isArray(data.pairs)) throw new Error(PAIRS_MESSAGE);
+        // Every pair is inserted in its order: the map keeps each key object it is given, so a
+        // repeated key stays
+        const plutusMap = new PlutusMap();
+        for (const pair of data.pairs as unknown[]) {
+          if (
+            !Array.isArray(pair) ||
+            pair.length !== 2 ||
+            pair[0] === undefined ||
+            pair[1] === undefined
+          ) {
+            throw new Error(PAIRS_MESSAGE);
+          }
+          plutusMap.insert(toPlutusData(pair[0]), toPlutusData(pair[1]));
+        }
         return PlutusData.newMap(plutusMap);
       } else {
         return PlutusData.newConstrPlutusData(
@@ -73,6 +156,21 @@ type KeyValuePlutusDataJson = {
 /** Hex of whole bytes, in either case; the empty text is no bytes */
 const HEX_BYTES = /^(?:[0-9a-fA-F]{2})*$/;
 
+/** An integer of Plutus data in the JSON form, in its `field`: a JavaScript number is read as the
+ * exact value it holds, past 2^53 too, and one with a fraction is refused; a bigint and a string
+ * are read as before. JSON text holds no number that is not a safe integer (`parseJsonText`) */
+const jsonInteger = (
+  value: number | bigint | string,
+  field: string,
+): bigint => {
+  if (typeof value === "number" && !Number.isInteger(value)) {
+    throw new Error(
+      `Malformed ${field} field in Plutus data, a number must be an integer`,
+    );
+  }
+  return BigInt(value);
+};
+
 function isMapPlutusDataJson(data: any) {
   return typeof data === "object" && Array.isArray(data);
 }
@@ -94,7 +192,7 @@ export const fromJsonToPlutusData = (data: object): PlutusData => {
       plutusList.add(fromJsonToPlutusData(val));
     });
     const plutusConstrData = new ConstrPlutusData(
-      BigInt(data.constructor),
+      jsonInteger(data.constructor, "constructor"),
       plutusList,
     );
     return PlutusData.newConstrPlutusData(plutusConstrData);
@@ -104,7 +202,7 @@ export const fromJsonToPlutusData = (data: object): PlutusData => {
       typeof data.int === "number" ||
       typeof data.int === "string"
     ) {
-      return PlutusData.newInteger(BigInt(data.int));
+      return PlutusData.newInteger(jsonInteger(data.int, "int"));
     } else {
       throw new Error(
         "Malformed int field in Plutus data, expected one of bigint, number or string",
@@ -164,7 +262,7 @@ export const fromBuilderToPlutusData = (data: BuilderData): PlutusData => {
   } else if (data.type === "JSON") {
     let content: object;
     if (typeof data.content === "string") {
-      content = JSON.parse(data.content);
+      content = parseJsonText(data.content);
     } else {
       content = data.content;
     }
@@ -176,81 +274,36 @@ export const fromBuilderToPlutusData = (data: BuilderData): PlutusData => {
   }
 };
 
-export const fromPlutusDataToJson = (data: PlutusData): object => {
-  if (data.getKind() === PlutusDataKind.ConstrPlutusData) {
-    const plutusData = data.asConstrPlutusData();
-    if (plutusData !== undefined) {
-      const fields = plutusData.getData();
-      const list: object[] = [];
-      for (let i = 0; i < fields.getLength(); i++) {
-        const element = fields.get(i);
-        list.push(fromPlutusDataToJson(element));
-      }
+/** Plutus data in the JSON form, from its prototype shape: an integer and a constructor's index
+ * as bigints, bytes in lower case hex, and a map with every pair it holds, in their order */
+const prototypeToJson = (data: PlutusDataPrototype): object => {
+  switch (data.type) {
+    case "CONSTR":
       return {
-        constructor: plutusData.getAlternative(),
-        fields: list,
+        constructor: data.alternative,
+        fields: data.fields.map(prototypeToJson),
       };
-    } else {
-      throw new Error("Invalid constructor data found");
-    }
-  } else if (data.getKind() === PlutusDataKind.Map) {
-    const plutusMap = data.asMap();
-    const mapList: {
-      k: object;
-      v: object;
-    }[] = [];
-    if (plutusMap !== undefined) {
-      const keys = plutusMap.getKeys();
-      for (let i = 0; i < keys.getLength(); i++) {
-        const key = keys.get(i);
-        const value = plutusMap.get(key);
-        if (value) {
-          mapList.push({
-            k: fromPlutusDataToJson(key),
-            v: fromPlutusDataToJson(value),
-          });
-        }
-      }
+    case "MAP":
       return {
-        map: mapList,
+        map: data.value.map(([k, v]) => ({
+          k: prototypeToJson(k),
+          v: prototypeToJson(v),
+        })),
       };
-    } else {
-      throw new Error("Invalid map data found");
-    }
-  } else if (data.getKind() === PlutusDataKind.List) {
-    const plutusList = data.asList();
-    if (plutusList !== undefined) {
-      const list: object[] = [];
-      for (let i = 0; i < plutusList.getLength(); i++) {
-        const element = plutusList.get(i);
-        list.push(fromPlutusDataToJson(element));
-      }
-      return { list: list };
-    } else {
-      throw new Error("Invalid list data found");
-    }
-  } else if (data.getKind() === PlutusDataKind.Integer) {
-    const plutusInt = data.asInteger();
-    if (plutusInt !== undefined) {
-      return {
-        int: plutusInt,
-      };
-    } else {
-      throw new Error("Invalid integer data found");
-    }
-  } else if (data.getKind() === PlutusDataKind.Bytes) {
-    const plutusBytes = data.asBoundedBytes();
-    if (plutusBytes !== undefined) {
-      return {
-        bytes: Buffer.from(plutusBytes).toString("hex"),
-      };
-    } else {
-      throw new Error("Invalid bytes data found");
-    }
-  } else {
-    throw new Error("Invalid Plutus data found");
+    case "LIST":
+      return { list: data.value.map(prototypeToJson) };
+    case "INTEGER":
+      return { int: data.value };
+    case "BYTES":
+      return { bytes: data.value };
   }
 };
+
+/** Plutus data in the JSON form, read from its bytes: a map shows every pair it holds, in their
+ * order, a repeated key with each of its own values, and an integer past 64 bits is read as its
+ * tag says */
+export const fromPlutusDataToJson = (data: PlutusData): object =>
+  prototypeToJson(plutusDataToPrototype(data));
 
 const datumCborToJson = <T = any>(datumCbor: string): T => {
   const parsedDatum = PlutusData.fromCbor(HexBlob(datumCbor));

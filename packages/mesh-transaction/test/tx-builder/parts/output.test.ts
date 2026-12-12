@@ -1,5 +1,6 @@
 import {
   mConStr0,
+  mPairs,
   NativeScript,
   resolveDataHash,
   resolveScriptRef,
@@ -141,6 +142,31 @@ describe("output", () => {
         datum: { type: "hash", hash: hash.toUpperCase() },
       }).output.plutus_data,
     ).toEqual({ type: "DATA_HASH", value: hash });
+  });
+
+  it("keeps every pair of a datum given as pairs, a repeated key included", () => {
+    // {h'aa': 1, h'aa': 2}
+    const datum = mPairs([
+      ["aa", 1],
+      ["aa", 2],
+    ]);
+    const hex = "a241aa0141aa02";
+
+    expect(
+      output({ address, value: [], datum: { type: "inline", data: datum } })
+        .output.plutus_data,
+    ).toEqual({ type: "DATA", value: { type: "CBOR", hex } });
+
+    const embedded = output({
+      address,
+      value: [],
+      datum: { type: "hash", data: datum, embed: true },
+    });
+    expect(embedded.output.plutus_data).toEqual({
+      type: "DATA_HASH",
+      value: resolveDataHash(hex, "CBOR"),
+    });
+    expect(embedded.embeddedDatum).toEqual({ type: "CBOR", hex });
   });
 
   it("carries a Plutus or native reference script", () => {
