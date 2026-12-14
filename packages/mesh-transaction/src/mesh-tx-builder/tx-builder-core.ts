@@ -1936,9 +1936,21 @@ export class MeshTxBuilderCore {
     this.proposalItem = undefined;
   };
 
+  /**
+   * Plutus data in the JSON form as JSON text, which is read with every integer exact. A
+   * JavaScript number that is an integer past 2^53 is written as the exact value it holds, the
+   * integer it has always been taken as, and not in its shortest digits, which name another
+   * integer: 1152921504606847000 for 2^60, which is 1152921504606846976
+   */
   protected castRawDataToJsonString = (rawData: object | string) => {
     if (typeof rawData === "object") {
-      return JSONBig.stringify(rawData);
+      return JSONBig.stringify(rawData, (_key, value: unknown) =>
+        typeof value === "number" &&
+        Number.isInteger(value) &&
+        !Number.isSafeInteger(value)
+          ? BigInt(value)
+          : value,
+      );
     } else {
       return rawData as string;
     }

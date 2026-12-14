@@ -1,8 +1,12 @@
 import {
   bool,
+  byteString,
+  integer,
   mBool,
+  mPairs,
   mPlutusBSArrayToString,
   mStringToPlutusBSArray,
+  pairs,
 } from "@meshsdk/common";
 
 import { serializeData } from "./common";
@@ -16,6 +20,37 @@ describe("Plutus data type", () => {
     test("bool - false", () => {
       const [meshCbor, jsonCbor] = serializeData(mBool(false), bool(false));
       expect(meshCbor).toBe(jsonCbor);
+    });
+  });
+
+  describe("pairs", () => {
+    test("mPairs builds { pairs }, in the order given", () => {
+      expect(
+        mPairs([
+          [1, 2],
+          [1, 3],
+        ]),
+      ).toEqual({
+        pairs: [
+          [1, 2],
+          [1, 3],
+        ],
+      });
+      expect(mPairs([])).toEqual({ pairs: [] });
+    });
+    test("pairs - a repeated key keeps each pair", () => {
+      const [meshCbor, jsonCbor] = serializeData(
+        mPairs([
+          ["aa", 1],
+          ["aa", 2],
+        ]),
+        pairs([
+          [byteString("aa"), integer(1)],
+          [byteString("aa"), integer(2)],
+        ]),
+      );
+      expect(meshCbor).toBe(jsonCbor);
+      expect(meshCbor).toBe("a241aa0141aa02");
     });
   });
 });

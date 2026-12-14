@@ -3,7 +3,30 @@ import JSONBig from "json-bigint";
 import { NativeScript } from "@meshsdk/common";
 import { CardanoSDKSerializer } from "@meshsdk/core-cst";
 
-import { normalizePlutusScript, parseDatumCbor } from "../../src";
+import {
+  fromPlutusDataToJson,
+  HexBlob,
+  normalizePlutusScript,
+  parseDatumCbor,
+  PlutusData,
+} from "../../src";
+
+/** Integers at the bounds of CBOR major types 0 and 1 and past them, written as tag 2 (n) or
+ * tag 3 (-1 - n) over the big-endian bytes of n, in chunks of 64 bytes past 64 of them */
+const BIG_NUMBERS: [string, bigint][] = [
+  ["3bffffffffffffffff", -(2n ** 64n)],
+  ["c349010000000000000000", -(2n ** 64n) - 1n],
+  ["c349010000000000000001", -(2n ** 64n) - 2n],
+  [`c35840${"ff".repeat(64)}`, -(2n ** 512n)],
+  [`c35f584001${"00".repeat(63)}4100ff`, -(2n ** 512n) - 1n],
+  ["c340", -1n],
+  ["1bffffffffffffffff", 2n ** 64n - 1n],
+  ["c249010000000000000000", 2n ** 64n],
+  ["c249010000000000000001", 2n ** 64n + 1n],
+  [`c25840${"ff".repeat(64)}`, 2n ** 512n - 1n],
+  [`c25f584001${"00".repeat(63)}4100ff`, 2n ** 512n],
+  ["c240", 0n],
+];
 
 describe("Serialization utils", () => {
   const serializer = new CardanoSDKSerializer();
@@ -313,6 +336,49 @@ describe("Serialization utils", () => {
         ],
       }),
     );
+  });
+
+  it("parse datum cbor of a map that repeats a key, each pair with its own value", () => {
+    const repeated = {
+      map: [
+        { k: { int: 1n }, v: { int: 2n } },
+        { k: { int: 1n }, v: { int: 3n } },
+      ],
+    };
+    expect(parseDatumCbor("a201020103")).toEqual(repeated);
+    expect(
+      fromPlutusDataToJson(PlutusData.fromCbor(HexBlob("a201020103"))),
+    ).toEqual(repeated);
+    // {h'aa': 1, h'bb': 2, h'aa': 3}, of indefinite length, in a constructor
+    expect(parseDatumCbor("d8799fbf41aa0141bb0241aa03ffff")).toEqual({
+      constructor: 0n,
+      fields: [
+        {
+          map: [
+            { k: { bytes: "aa" }, v: { int: 1n } },
+            { k: { bytes: "bb" }, v: { int: 2n } },
+            { k: { bytes: "aa" }, v: { int: 3n } },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("parse datum cbor of an integer past 64 bits as n for tag 2 and -1 - n for tag 3", () => {
+    for (const [cbor, value] of BIG_NUMBERS) {
+      expect([cbor, parseDatumCbor(cbor)]).toEqual([cbor, { int: value }]);
+      expect([
+        cbor,
+        fromPlutusDataToJson(PlutusData.fromCbor(HexBlob(cbor))),
+      ]).toEqual([cbor, { int: value }]);
+    }
+    // All of them in one list, and one as a map's key: {-(2^64) - 1: 1}
+    expect(
+      parseDatumCbor(`9f${BIG_NUMBERS.map(([cbor]) => cbor).join("")}ff`),
+    ).toEqual({ list: BIG_NUMBERS.map(([, value]) => ({ int: value })) });
+    expect(parseDatumCbor("a1" + "c349010000000000000000" + "01")).toEqual({
+      map: [{ k: { int: -(2n ** 64n) - 1n }, v: { int: 1n } }],
+    });
   });
 
   it("resolve private key", () => {

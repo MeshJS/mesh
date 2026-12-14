@@ -155,6 +155,88 @@ describe("a map that repeats a key", () => {
   });
 });
 
+describe("an integer written as a big number", () => {
+  /** Integers at the bounds of CBOR major types 0 and 1 and past them, written as tag 2 (n) or
+   * tag 3 (-1 - n) over the big-endian bytes of n, in chunks of 64 bytes past 64 of them */
+  const BIG_NUMBERS: [string, bigint][] = [
+    ["3bffffffffffffffff", -(2n ** 64n)],
+    ["c349010000000000000000", -(2n ** 64n) - 1n],
+    ["c349010000000000000001", -(2n ** 64n) - 2n],
+    [`c35840${"ff".repeat(64)}`, -(2n ** 512n)],
+    [`c35f584001${"00".repeat(63)}4100ff`, -(2n ** 512n) - 1n],
+    ["c340", -1n],
+    ["1bffffffffffffffff", 2n ** 64n - 1n],
+    ["c249010000000000000000", 2n ** 64n],
+    ["c249010000000000000001", 2n ** 64n + 1n],
+    [`c25840${"ff".repeat(64)}`, 2n ** 512n - 1n],
+    [`c25f584001${"00".repeat(63)}4100ff`, 2n ** 512n],
+    ["c240", 0n],
+  ];
+
+  it("is n for tag 2 and -1 - n for tag 3, n the unsigned integer of its bytes, joined when in chunks", () => {
+    for (const [cbor, value] of BIG_NUMBERS)
+      expect([
+        cbor,
+        plutusDataToPrototype(PlutusData.fromCbor(HexBlob(cbor))),
+      ]).toEqual([cbor, int(value)]);
+    // All of them in one list, and one as a map's key: {-(2^64) - 1: 1}
+    const all = BIG_NUMBERS.map(([cbor]) => cbor).join("");
+    expect(
+      plutusDataToPrototype(PlutusData.fromCbor(HexBlob(`9f${all}ff`))),
+    ).toEqual({
+      type: "LIST",
+      value: BIG_NUMBERS.map(([, value]) => int(value)),
+    });
+    expect(
+      plutusDataToPrototype(
+        PlutusData.fromCbor(HexBlob("a1" + "c349010000000000000000" + "01")),
+      ),
+    ).toEqual({ type: "MAP", value: [[int(-(2n ** 64n) - 1n), int(1n)]] });
+  });
+
+  it("is read so as an inline datum and in redeemer data, the bytes written as given", () => {
+    for (const [cbor, value] of BIG_NUMBERS) {
+      // The redeemer data is a list holding the integer
+      const redeemer = `81${cbor}`;
+      const prototype: TransactionPrototype = {
+        body: {
+          fee: "170000",
+          inputs: [{ transaction_id: TX_HASH, index: 0 }],
+          outputs: [
+            {
+              address: ADDRESS,
+              amount: { coin: "5000000" },
+              plutus_data: { type: "DATA", value: { type: "CBOR", hex: cbor } },
+            },
+          ],
+        },
+        is_valid: true,
+        witness_set: {
+          redeemers: [
+            {
+              tag: { type: "SPEND" },
+              index: "0",
+              data: { type: "CBOR", hex: redeemer },
+              ex_units: { mem: "1000", steps: "500" },
+            },
+          ],
+        },
+      };
+      const encoded = transactionPrototypeToHex(prototype);
+      expect([cbor, encoded.includes(cbor)]).toEqual([cbor, true]);
+      const read = transactionPrototypeFromHex(encoded);
+      expect([cbor, read.body.outputs[0]!.plutus_data]).toEqual([
+        cbor,
+        { type: "DATA", value: { type: "MANUAL", data: int(value) } },
+      ]);
+      expect([cbor, read.witness_set.redeemers![0]!.data]).toEqual([
+        cbor,
+        { type: "MANUAL", data: { type: "LIST", value: [int(value)] } },
+      ]);
+    }
+  });
+});
+
 describe("a constructor's alternative read as the value decoder reads it", () => {
   /** A constructor of tag `tag` with one field, the integer 0 */
   const constr = (tag: number) => {

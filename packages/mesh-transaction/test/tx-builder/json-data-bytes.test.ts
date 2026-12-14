@@ -5,6 +5,7 @@ import {
   DEFAULT_V3_COST_MODEL_LIST,
   IEvaluator,
   resolvePlutusScriptAddress,
+  value,
 } from "@meshsdk/core";
 import {
   Cardano,
@@ -15,7 +16,7 @@ import {
   TxCBOR,
 } from "@meshsdk/core-cst";
 
-import { MeshTxBuilder } from "../../src";
+import { MeshTxBuilder, MeshTxBuilderV2 } from "../../src";
 import {
   certificate,
   mint,
@@ -325,5 +326,171 @@ describe("The bytes of Plutus data in the JSON form", () => {
             .filter((datum) => datum !== undefined),
         ).toEqual([hex]);
       }
+  });
+});
+
+/*
+ * The integers of Plutus data in the JSON form are taken exactly, past 2^53 too: from JSON text
+ * (below about 1.8 × 10^308), and from an object, where a JavaScript number is the exact value it
+ * holds, as before. The old
+ * MeshTxBuilder writes an object as JSON text, each such number in the digits of that value.
+ * JSON text whose form does not give an integer exactly, or whose object repeats a key, is
+ * refused.
+ */
+
+/** The inline datums of the transaction `tx` */
+const inlineDatums = (tx: string) =>
+  Transaction.fromCbor(TxCBOR(tx))
+    .body()
+    .outputs()
+    .map((o) => o.datum()?.asInlineData()?.toCbor())
+    .filter((datum) => datum !== undefined);
+
+/** The data of the redeemers of the transaction `tx` */
+const redeemerData = (tx: string) =>
+  Transaction.fromCbor(TxCBOR(tx))
+    .witnessSet()
+    .redeemers()
+    ?.values()
+    .map((r) => r.data().toCbor());
+
+describe("The integers of Plutus data in the JSON form", () => {
+  // 2^60 + 1, past the integers a JavaScript number holds exactly
+  const text = '{"int":1152921504606846977}';
+  const exact = "1b1000000000000001";
+  const fundsAmount = [{ unit: "lovelace", quantity: "1000000000" }];
+
+  it("are taken exactly from JSON text as an inline datum and as a redeemer, by the part and in the transaction", async () => {
+    const paid = output({
+      address,
+      value: { lovelace: 2_000_000n },
+      datum: { type: "inline", data: json(text) },
+    });
+    expect(paid.output.plutus_data).toEqual({
+      type: "DATA",
+      value: { type: "CBOR", hex: exact },
+    });
+    const minted = mint.plutus({
+      script,
+      redeemer: { data: json(text) },
+      assets: { "01": 1n },
+    });
+    expect(minted).toMatchObject({
+      witness: { redeemer: { data: { type: "CBOR", hex: exact } } },
+    });
+    const built = await builder().build([paid, minted], { payer });
+    expect(inlineDatums(built.tx)).toEqual([exact]);
+    expect(redeemerData(built.tx)).toEqual([exact]);
+  });
+
+  it("are taken by the old MeshTxBuilder from a JSON object as an inline datum and as a redeemer, a JavaScript number as the exact value it holds, as before, and a bigint exactly", async () => {
+    const cases: [string, number | bigint, string][] = [
+      ["2 ** 60", 2 ** 60, "1b1000000000000000"],
+      ["-(2 ** 60)", -(2 ** 60), "3b0fffffffffffffff"],
+      ["2 ** 64", 2 ** 64, "c249010000000000000000"],
+      ["1e21", 1e21, "c2493635c9adc5dea00000"],
+      ["2n ** 60n + 1n", 2n ** 60n + 1n, exact],
+    ];
+    for (const [at, int, hex] of cases) {
+      const legacy = await new MeshTxBuilder({
+        params: DEFAULT_PROTOCOL_PARAMETERS,
+      })
+        .txIn(funds.txHash, 0, fundsAmount, address)
+        .mintPlutusScriptV3()
+        .mint("1", alwaysSucceedHash, "01")
+        .mintingScript(alwaysSucceedCbor)
+        .mintRedeemerValue({ int }, "JSON")
+        .txOut(address, [{ unit: "lovelace", quantity: "2000000" }])
+        .txOutInlineDatumValue({ int }, "JSON")
+        .txInCollateral(funds.txHash, 0, fundsAmount, address)
+        .changeAddress(address)
+        .complete();
+      expect([at, inlineDatums(legacy)]).toEqual([at, [hex]]);
+      expect([at, redeemerData(legacy)]).toEqual([at, [hex]]);
+      // MeshTxBuilderV2 builds with the old MeshTxBuilder
+      const v2 = new MeshTxBuilderV2({ params: DEFAULT_PROTOCOL_PARAMETERS });
+      v2.txIn(funds.txHash, 0, fundsAmount, address);
+      v2.mintPlutusV3("1", alwaysSucceedHash, "01")
+        .script(alwaysSucceedCbor)
+        .redeemerJson({ int })
+        .txOut(address, [{ unit: "lovelace", quantity: "2000000" }]);
+      v2.txOutInlineDatumValue({ int }, "JSON");
+      v2.txInCollateral(funds.txHash, 0, fundsAmount, address);
+      const built = await v2.changeAddress(address).complete();
+      expect([at, inlineDatums(built)]).toEqual([at, [hex]]);
+      expect([at, redeemerData(built)]).toEqual([at, [hex]]);
+    }
+  });
+
+  it("are taken from what value writes, a quantity of 10^18 as before, by the part, in the transaction and by the old MeshTxBuilder", async () => {
+    const unit = `${"ab".repeat(28)}6d657368`;
+    const tokens = value([{ unit, quantity: "1000000000000000000" }]);
+    const hex = `a1581c${"ab".repeat(28)}a1446d6573681b0de0b6b3a7640000`;
+    const paid = output({
+      address,
+      value: { lovelace: 2_000_000n },
+      datum: { type: "inline", data: json(tokens) },
+    });
+    expect(paid.output.plutus_data).toEqual({
+      type: "DATA",
+      value: { type: "CBOR", hex },
+    });
+    const built = await builder().build([paid], { payer });
+    expect(inlineDatums(built.tx)).toEqual([hex]);
+    const legacy = await new MeshTxBuilder({
+      params: DEFAULT_PROTOCOL_PARAMETERS,
+    })
+      .txOut(address, [{ unit: "lovelace", quantity: "2000000" }])
+      .txOutInlineDatumValue(tokens, "JSON")
+      .changeAddress(address)
+      .selectUtxosFrom([
+        {
+          input: { txHash: funds.txHash, outputIndex: 0 },
+          output: { address, amount: fundsAmount },
+        },
+      ])
+      .complete();
+    expect(inlineDatums(legacy)).toEqual([hex]);
+  });
+
+  it("are refused from JSON text in a form that does not give the integer exactly, or whose object repeats a key, INVALID_DATA at the part call", async () => {
+    const inexact =
+      "an integer cannot be read exactly from the form it is written in: write it out in plain digits";
+    // The text, the words of the refusal, and a run of the text it does not quote
+    const cases: [string, string, string][] = [
+      ['{"int":1e23}', inexact, "1e23"],
+      ['{"constructor":0,"fields":[{"int":1.5}]}', inexact, "1.5"],
+      ['{"int":1.0000000000000000}', inexact, "1.0000000000000000"],
+      ['{"int":1,"int":2}', 'Duplicate key "int"', '"int":2'],
+      ['{"list":[{"bytes":"aa","bytes":"bb"}]}', 'Duplicate key "bytes"', "bb"],
+    ];
+    for (const [content, words, shown] of cases) {
+      for (const [what, make] of PARTS)
+        await expectRefused(
+          [what, content],
+          () => make(json(content)),
+          "INVALID_DATA",
+          words,
+          shown,
+        );
+      // Answered by a redeemer function: INVALID_REDEEMER at the build
+      await expectRefused(
+        [content],
+        () =>
+          builder().build(
+            [
+              mint.plutus({
+                script,
+                redeemer: { data: () => json(content) },
+                assets: { "01": 1n },
+              }),
+            ],
+            { payer },
+          ),
+        "INVALID_REDEEMER",
+        words,
+        shown,
+      );
+    }
   });
 });

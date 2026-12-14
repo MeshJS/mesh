@@ -2154,6 +2154,25 @@ built.redeemers; // [{ tag: "SPEND", index, exUnits, data, label: "unlock", part
   either case: an odd number of digits or a character outside hex is `INVALID_DATA` at the part
   call (from a redeemer function, `INVALID_REDEEMER` at the build), the message quoting none of
   it, never read up to its first bad digit or with its last digit dropped.
+- A map of Mesh data given as a `Map` holds one entry per key, as a JavaScript `Map` does; a map
+  that repeats a key is given as `{ pairs }` (`mPairs([[key, value], ...])` from
+  `@meshsdk/core`), which keeps every pair in its order.
+- Plutus data in the JSON form given as JSON text (`content` a string) has its integers read
+  exactly: one written in plain digits is read as it is written, past 2^53 too, while its size
+  stays below about 1.8 × 10^308. A number written with a fraction or an exponent is read only
+  when its value is a safe integer and it is written in at most 15 characters, such as `1e3`; any
+  other, such as `1e23`, `1.5` or `1.0000000000000000`, is `INVALID_DATA` at the part call (from a
+  redeemer function, `INVALID_REDEEMER` at the build): write the integer in plain digits. The one
+  exception is a fraction too small for a JavaScript number, such as `1e-400`, which is read as 0,
+  as `JSON.parse` reads it. An object in the text that repeats a key is `INVALID_DATA` as well. In
+  JSON-form data given as an object, a JavaScript number is taken as the exact value it holds, as
+  before: `2 ** 60` is 2^60, and `1e23` is 99999999999999991611392; a number with a fraction is
+  `INVALID_DATA`, and an integer no JavaScript number holds is given as a bigint or a decimal
+  string. The old `MeshTxBuilder`, which hands such an object on as JSON text, writes each such
+  number in the digits of its exact value. JSON text an application makes itself with
+  `JSON.stringify` from an object holding a JavaScript number past 2^53 carries that number's
+  shortest digits, which name another integer (`1152921504606847000` for `2 ** 60`), and is read
+  as written: pass the object itself, or bigints. These rules are those of the JSON form only.
 - The slot of a native script's time lock (`after`, `before`) is one the ledger reads, from 0 to
   2^64 - 1, and is taken exactly, never through a JavaScript number: of a script given as CBOR its
   bytes are kept, of one given as an object `slot` is decimal digits (or a whole number) and is

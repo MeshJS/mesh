@@ -1,3 +1,4 @@
+import { Data } from "../../types";
 import { MConStr0, mConStr0, MConStr1, mConStr1 } from "./constructors";
 
 /**
@@ -6,12 +7,30 @@ import { MConStr0, mConStr0, MConStr1, mConStr1 } from "./constructors";
 export type MBool = MConStr0<[]> | MConStr1<[]>;
 
 /**
+ * Aiken alias
+ * The Mesh Data map written as its key-value pairs, in their order, where a key may repeat
+ */
+export type MPairs<K extends Data = Data, V extends Data = Data> = {
+  pairs: [K, V][];
+};
+
+/**
  * The utility function to create a Mesh Data boolean
  * @param b boolean value
  * @returns The Mesh Data boolean object
  */
 export const mBool = (b: boolean): MBool =>
   b ? mConStr1<[]>([]) : mConStr0<[]>([]);
+
+/**
+ * The utility function to create a Mesh Data map from its key-value pairs, keeping every pair in
+ * its order, a repeated key included (a `Map` holds one entry per key)
+ * @param pairs The key-value pairs of the map, in order
+ * @returns The Mesh Data pairs object
+ */
+export const mPairs = <P extends [Data, Data]>(
+  pairs: P[],
+): MPairs<P[0], P[1]> => ({ pairs });
 
 /**
  * Converting a hex string into a BuiltinByteString Array, with max 32 bytes on each items

@@ -482,6 +482,8 @@ export const utxosToCborMap = (utxos: UTxO[]): string => {
   return cborWriter.encodeAsHex();
 };
 
+/** The UTxOs of CBOR maps of inputs to outputs, each output taken as it is decoded: a datum
+ * keeps its bytes, and with them its hash */
 export const cborMapToUtxos = (cborMaps: string[]): UTxO[] => {
   const utxos: UTxO[] = [];
   for (const cborMap of cborMaps) {
@@ -495,10 +497,10 @@ export const cborMapToUtxos = (cborMaps: string[]): UTxO[] => {
     for (let i = 0; i < mapLength; i++) {
       const inputCbor = cborReader.readEncodedValue();
       const outputCbor = cborReader.readEncodedValue();
-      const utxo = Serialization.TransactionUnspentOutput.fromCore([
-        Serialization.TransactionInput.fromCbor(inputCbor).toCore(),
-        Serialization.TransactionOutput.fromCbor(outputCbor).toCore(),
-      ]);
+      const utxo = new Serialization.TransactionUnspentOutput(
+        Serialization.TransactionInput.fromCbor(HexBlob.fromBytes(inputCbor)),
+        Serialization.TransactionOutput.fromCbor(HexBlob.fromBytes(outputCbor)),
+      );
       utxos.push(fromTxUnspentOutput(utxo));
     }
   }
