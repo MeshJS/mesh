@@ -215,7 +215,10 @@ export class TxTester {
       assetName,
       quantity,
     );
-    const isOnlyOneMint = this.txBody.mints?.length === 1;
+    // One mint entry holds every token of its policy, so count the tokens
+    const mintedTokens =
+      this.txBody.mints?.reduce((n, mint) => n + mint.mintValue.length, 0) || 0;
+    const isOnlyOneMint = mintedTokens === 1;
 
     if (!isTokenMinted) {
       this.addTrace(
@@ -227,7 +230,7 @@ export class TxTester {
     if (!isOnlyOneMint) {
       this.addTrace(
         "onlyTokenMinted",
-        `Expected only one mint, but found ${this.txBody.mints?.length || 0} mints.`,
+        `Expected only one mint, but found ${mintedTokens} mints.`,
       );
     }
 
@@ -247,9 +250,9 @@ export class TxTester {
     quantity: number,
   ): this => {
     const filteredMints =
-      this.txBody.mints?.filter((token) => {
-        return token.policyId === policyId;
-      }) || [];
+      this.txBody.mints?.flatMap((token) =>
+        token.policyId === policyId ? token.mintValue : [],
+      ) || [];
 
     const isTokenMinted = tokenMintedLogic(
       this.txBody.mints,
