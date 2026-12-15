@@ -61,12 +61,11 @@ export const experimentalSelectUtxos = (
       selectedInputs.add(inputIndex);
       set.delete(inputIndex);
       for (const asset of utxo.output.amount) {
+        const required = totalRequiredAssets.get(asset.unit);
+        if (required === undefined) continue;
         totalRequiredAssets.set(
           asset.unit,
-          String(
-            Number(totalRequiredAssets.get(asset.unit)) -
-              Number(asset.quantity),
-          ),
+          String(Number(required) - Number(asset.quantity)),
         );
       }
     }

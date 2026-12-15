@@ -144,5 +144,58 @@ describe("Experimental Utxo selection", () => {
         }),
       ).toBeGreaterThan(-1);
     });
+
+    test("does not select utxos for assets that are not required", () => {
+      const address =
+        "addr_test1qqzgg5pcaeyea69uptl9da5g7fajm4m0yvxndx9f4lxpkehqgezy0s04rtdwlc0tlvxafpdrfxnsg7ww68ge3j7l0lnszsw2wt";
+      const requiredUnit =
+        "740de29e6df5871d2203a25c9690d957fae861dd3791c1acbdc91146";
+      const otherUnit =
+        "f060f0ef7fa4c3c6d3a4f831c639038db0f625c548a711f2b276a282";
+      const txHash =
+        "b1b145db3b1c577a44a885a53720c22509598035ddc2dd9a1eb6633bcd0861b4";
+      const utxos = [
+        {
+          input: { outputIndex: 0, txHash },
+          output: {
+            address,
+            amount: [
+              { unit: "lovelace", quantity: "20000000" },
+              { unit: requiredUnit, quantity: "1" },
+              { unit: otherUnit, quantity: "1" },
+            ],
+          },
+        },
+        {
+          input: { outputIndex: 1, txHash },
+          output: {
+            address,
+            amount: [
+              { unit: "lovelace", quantity: "2000000" },
+              { unit: otherUnit, quantity: "5" },
+            ],
+          },
+        },
+        {
+          input: { outputIndex: 2, txHash },
+          output: {
+            address,
+            amount: [
+              { unit: "lovelace", quantity: "2000000" },
+              { unit: otherUnit, quantity: "7" },
+            ],
+          },
+        },
+      ];
+
+      const requiredAssets = new Map<string, string>();
+      requiredAssets.set(requiredUnit, "1");
+      const selectedUtxos = experimentalSelectUtxos(
+        requiredAssets,
+        utxos,
+        "5000000",
+      );
+      expect(selectedUtxos.map((utxo) => utxo.input.outputIndex)).toEqual([0]);
+    });
   });
 });
