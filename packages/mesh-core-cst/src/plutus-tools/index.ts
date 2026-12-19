@@ -30,13 +30,30 @@ Apache-2.0 License for more details.
  * SOFTWARE.
  */
 
-import { Cbor, CborBytes } from "@harmoniclabs/cbor";
-import { dataFromCbor } from "@harmoniclabs/plutus-data";
+import {
+  Cbor,
+  CborArray,
+  CborBytes,
+  CborMap,
+  CborObj,
+  CborTag,
+  CborUInt,
+} from "@harmoniclabs/cbor";
+import {
+  constrNumberToCborTag,
+  DataB,
+  DataConstr,
+  dataFromCbor,
+  DataList,
+  DataMap,
+  dataToCborObj,
+  Data as ScriptData,
+} from "@harmoniclabs/plutus-data";
 import {
   Application,
-  encodeUPLC,
   parseUPLC,
   UPLCConst,
+  UPLCEncoder,
   UPLCProgram,
 } from "@harmoniclabs/uplc";
 
@@ -57,9 +74,58 @@ const supportedPlutusCoreVersions = [
 ];
 
 export type OutputEncoding =
-  | "SingleCBOR"
-  | "DoubleCBOR"
-  | "PurePlutusScriptBytes";
+  "SingleCBOR" | "DoubleCBOR" | "PurePlutusScriptBytes";
+
+// plutus-data 1.2 passes trailing chunks as a second constructor argument.
+// cbor 1.6 expects all chunks together. Handle nested and already-applied
+// constants too, preserving the existing encoding of lists, maps and tags.
+function scriptDataToCbor(data: ScriptData): CborObj {
+  if (data instanceof DataB) {
+    const bytes = data.bytes.toBuffer();
+    if (bytes.length <= 64) return new CborBytes(bytes);
+
+    const chunks: CborBytes[] = [];
+    for (let start = 0; start < bytes.length; start += 64) {
+      chunks.push(new CborBytes(bytes.subarray(start, start + 64)));
+    }
+    return new CborBytes(chunks);
+  }
+
+  if (data instanceof DataMap) {
+    return new CborMap(
+      data.map.map(({ fst, snd }) => ({
+        k: scriptDataToCbor(fst),
+        v: scriptDataToCbor(snd),
+      })),
+      { indefinite: data.map.length > 0 },
+    );
+  }
+
+  if (data instanceof DataList) {
+    return new CborArray(data.list.map(scriptDataToCbor), {
+      indefinite: data.list.length > 0,
+    });
+  }
+
+  if (data instanceof DataConstr) {
+    const tag = constrNumberToCborTag(data.constr);
+    const fields = scriptDataToCbor(new DataList(data.fields));
+    return new CborTag(
+      tag,
+      tag === 102n
+        ? new CborArray([new CborUInt(data.constr), fields])
+        : fields,
+    );
+  }
+
+  return dataToCborObj(data);
+}
+
+class ScriptEncoder extends UPLCEncoder {
+  override encodeConstValueData(data: ScriptData) {
+    return this.encodeConstValueByteString(Cbor.encode(scriptDataToCbor(data)));
+  }
+}
 
 /**
  * Applies arguments to a Plutus script, effectively parameterizing the script with provided data.
@@ -98,7 +164,9 @@ const applyArgsToPlutusScript = (
   }
 
   const encodedProgram = new UPLCProgram(parsedProgram.version, body);
-  const newPlutusScriptBytes = encodeUPLC(encodedProgram).toBuffer().buffer;
+  const newPlutusScriptBytes = new ScriptEncoder()
+    .compile(encodedProgram)
+    .toBuffer().buffer;
   return applyEncoding(newPlutusScriptBytes, outputEncoding);
 };
 

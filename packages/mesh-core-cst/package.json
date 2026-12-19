@@ -26,7 +26,7 @@
     "pack": "npm pack --pack-destination=./dist",
     "test": "npm run test:scalus && jest",
     "test:scalus": "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js --config jest.scalus.config.ts",
-    "test:package": "node --test test/scalus-package.test.mjs"
+    "test:package": "node --test test/scalus-package.test.mjs test/apply-params-package.test.mjs"
   },
   "devDependencies": {
     "@meshsdk/configs": "*",
