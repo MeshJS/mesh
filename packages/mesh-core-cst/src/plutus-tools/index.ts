@@ -44,6 +44,7 @@ import {
   DataB,
   DataConstr,
   dataFromCbor,
+  DataI,
   DataList,
   DataMap,
   dataToCborObj,
@@ -76,19 +77,39 @@ const supportedPlutusCoreVersions = [
 export type OutputEncoding =
   "SingleCBOR" | "DoubleCBOR" | "PurePlutusScriptBytes";
 
-// plutus-data 1.2 passes trailing chunks as a second constructor argument.
-// cbor 1.6 expects all chunks together. Handle nested and already-applied
-// constants too, preserving the existing encoding of lists, maps and tags.
-function scriptDataToCbor(data: ScriptData): CborObj {
-  if (data instanceof DataB) {
-    const bytes = data.bytes.toBuffer();
-    if (bytes.length <= 64) return new CborBytes(bytes);
+// The ledger refuses a byte string of over 64 bytes unless it is cut into
+// chunks of at most 64.
+function bytesToCbor(bytes: Uint8Array): CborBytes {
+  if (bytes.length <= 64) return new CborBytes(bytes);
 
-    const chunks: CborBytes[] = [];
-    for (let start = 0; start < bytes.length; start += 64) {
-      chunks.push(new CborBytes(bytes.subarray(start, start + 64)));
-    }
-    return new CborBytes(chunks);
+  const chunks: CborBytes[] = [];
+  for (let start = 0; start < bytes.length; start += 64) {
+    chunks.push(new CborBytes(bytes.subarray(start, start + 64)));
+  }
+  return new CborBytes(chunks);
+}
+
+// An integer beyond 64 bits is a bignum: big-endian bytes of n under tag 2, or
+// of -1 - n under tag 3.
+function bignumToCbor(n: bigint): CborTag {
+  const hex = (n < 0n ? -1n - n : n).toString(16);
+  const bytes = Buffer.from(hex.length % 2 ? `0${hex}` : hex, "hex");
+  return new CborTag(n < 0n ? 3n : 2n, bytesToCbor(bytes));
+}
+
+// plutus-data 1.2 passes trailing chunks as a second constructor argument.
+// cbor 1.6 expects all chunks together. It also writes a bignum as one byte
+// string of any length and refuses an integer below -(2^64). Handle nested and
+// already-applied constants too, preserving the existing encoding of lists,
+// maps and tags.
+function scriptDataToCbor(data: ScriptData): CborObj {
+  if (data instanceof DataB) return bytesToCbor(data.bytes.toBuffer());
+
+  if (
+    data instanceof DataI &&
+    (data.int >= 1n << 64n || data.int < -(1n << 64n))
+  ) {
+    return bignumToCbor(data.int);
   }
 
   if (data instanceof DataMap) {

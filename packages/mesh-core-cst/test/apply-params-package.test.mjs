@@ -45,4 +45,29 @@ for (const format of ["esm", "cjs"]) {
     assert.equal(pair.snd.list[0].bytes.toString(), hex);
     assert.equal(argTerm.value.bytes.toString(), "1234");
   });
+
+  // 2^512 takes 65 bytes: a chunk of 64 and a chunk of 1
+  const over64 = `5f584001${"00".repeat(63)}4100ff`;
+
+  for (const [name, value, cbor] of [
+    ["2^64 - 1", 2n ** 64n - 1n, "1bffffffffffffffff"],
+    ["-(2^64)", -(2n ** 64n), "3bffffffffffffffff"],
+    ["2^64", 2n ** 64n, "c249010000000000000000"],
+    ["-(2^64) - 1", -(2n ** 64n) - 1n, "c349010000000000000000"],
+    ["2^512 - 1", 2n ** 512n - 1n, `c25840${"ff".repeat(64)}`],
+    ["2^512", 2n ** 512n, `c2${over64}`],
+    ["-(2^512) - 1", -(2n ** 512n) - 1n, `c3${over64}`],
+  ]) {
+    test(`${format} preserves the integer script parameter ${name}`, () => {
+      const result = applyParamsToScript(identity, [value]);
+      assert.ok(result.includes(cbor));
+      assert.equal(appliedBody(result).argTerm.value.int, value);
+    });
+  }
+
+  test(`${format} keeps a large integer when applying a second parameter`, () => {
+    const first = applyParamsToScript(identity, [[2n ** 512n]]);
+    const result = applyParamsToScript(first, ["1234"]);
+    assert.ok(result.includes(`c2${over64}`));
+  });
 }
