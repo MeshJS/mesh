@@ -4,7 +4,15 @@
  * matches the derived/declared script address, but never validates datum *content* - that's
  * the resource server's responsibility.
  */
-import { dataFromCbor, dataToCbor } from "@harmoniclabs/plutus-data";
+import {
+  DataB,
+  DataConstr,
+  dataFromCbor,
+  DataI,
+  DataList,
+  DataMap,
+  Data as PlutusData,
+} from "@harmoniclabs/plutus-data";
 
 import { Data, mConStr } from "@meshsdk/common";
 import {
@@ -169,6 +177,36 @@ export const buildScriptOutputDatum = (
 };
 
 /**
+ * Whether two decoded Plutus data trees are the same value. The trees are compared as they are:
+ * the encoder of `@harmoniclabs/plutus-data` 1.2 keeps only the first 64 bytes of a longer byte
+ * string and refuses integers below -(2^64), so neither side is encoded again.
+ */
+const sameData = (a: PlutusData, b: PlutusData): boolean => {
+  if (a instanceof DataI) return b instanceof DataI && a.int === b.int;
+  if (a instanceof DataB)
+    return b instanceof DataB && a.bytes.toString() === b.bytes.toString();
+  if (a instanceof DataList)
+    return b instanceof DataList && sameItems(a.list, b.list);
+  if (a instanceof DataConstr)
+    return (
+      b instanceof DataConstr &&
+      a.constr === b.constr &&
+      sameItems(a.fields, b.fields)
+    );
+  // A map is a list of pairs: their order counts and a key may repeat.
+  return (
+    b instanceof DataMap &&
+    sameItems(
+      a.map.flatMap(({ fst, snd }) => [fst, snd]),
+      b.map.flatMap(({ fst, snd }) => [fst, snd]),
+    )
+  );
+};
+
+const sameItems = (a: PlutusData[], b: PlutusData[]): boolean =>
+  a.length === b.length && a.every((item, i) => sameData(item, b[i]!));
+
+/**
  * Compares the datum a script offer declares with the inline datum found on the `payTo` output.
  * The contents are never judged (that is the server's contract, not ours); only that the declared
  * datum is the one attached. Datums are compared as Plutus data trees, so equivalent CBOR
@@ -181,9 +219,7 @@ export const declaredDatumStatus = (
   if (extra.datum === undefined) return "ok";
   if (inlineDatumCbor === undefined) return "missing";
   try {
-    const canonical = (cbor: string) =>
-      dataToCbor(dataFromCbor(cbor)).toString();
-    return canonical(extra.datum) === canonical(inlineDatumCbor)
+    return sameData(dataFromCbor(extra.datum), dataFromCbor(inlineDatumCbor))
       ? "ok"
       : "mismatch";
   } catch {

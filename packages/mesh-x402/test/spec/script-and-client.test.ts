@@ -6,7 +6,11 @@ import { buildPaymentPayload } from "../../src/client/build";
 import { fetchWithPayment } from "../../src/client/fetch";
 import { signPayment } from "../../src/client/sign";
 import { verifyPayment } from "../../src/facilitator/verify";
-import { resolveScriptAddress, resolveScriptHash } from "../../src/script";
+import {
+  declaredDatumStatus,
+  resolveScriptAddress,
+  resolveScriptHash,
+} from "../../src/script";
 import {
   PaymentRequirements,
   PaymentRequirementsExtraScript,
@@ -159,6 +163,45 @@ describe("script method", () => {
         isValid: false,
         invalidReason: "SCRIPT_DATUM_MISMATCH",
       });
+    });
+
+    // 96 bytes: a chunk of 64 and a chunk of 32
+    const longBytes = (tail: string) =>
+      `5f5840${"11".repeat(64)}5820${tail.repeat(32)}ff`;
+
+    it("rejects a datum that differs only past byte 64 of a byte string", async () => {
+      const { fetcher, signed } = await build({ datum: longBytes("22") });
+      expect(
+        await verifyAgainst(signed, fetcher, { datum: longBytes("11") }),
+      ).toEqual({
+        isValid: false,
+        invalidReason: "SCRIPT_DATUM_MISMATCH",
+      });
+      expect(
+        await verifyAgainst(signed, fetcher, { datum: longBytes("22") }),
+      ).toEqual({ isValid: true });
+    });
+
+    it("compares whole values, whatever their CBOR encoding", () => {
+      const status = (declared: string, attached: string) =>
+        declaredDatumStatus(
+          { datum: declared } as PaymentRequirementsExtraScript,
+          attached,
+        );
+      expect(status(longBytes("11"), `5840${"11".repeat(64)}`)).toBe(
+        "mismatch",
+      );
+      expect(status("420102", "5f41014102ff")).toBe("ok"); // chunked
+      // -(2^64) - 1 and -(2^64) - 2
+      const big = "c349010000000000000000";
+      expect(status(big, big)).toBe("ok");
+      expect(status(big, "c349010000000000000001")).toBe("mismatch");
+      // the map {1: 2, 1: 3}: written indefinite, then with its pairs swapped
+      expect(status("a201020103", "bf01020103ff")).toBe("ok");
+      expect(status("a201020103", "a201030102")).toBe("mismatch");
+      expect(status("d87980", "d866820080")).toBe("ok"); // constr 0, both forms
+      expect(status("d87980", "d87a80")).toBe("mismatch");
+      expect(status("01", "4101")).toBe("mismatch");
     });
   });
 
