@@ -79,6 +79,15 @@ const supportedPlutusCoreVersions = [
 export type OutputEncoding =
   "SingleCBOR" | "DoubleCBOR" | "PurePlutusScriptBytes";
 
+export type ApplyParamsOptions = {
+  /**
+   * Write data constants the way Mesh 2.0 and earlier did, to get the same
+   * script, and so the same address: maps of indefinite length, and a longer
+   * head for -24, -256, -65536 and -2^32.
+   */
+  legacyEncoding?: boolean;
+};
+
 // The ledger refuses a byte string of over 64 bytes unless it is cut into
 // chunks of at most 64.
 function bytesToCbor(bytes: Uint8Array): CborBytes {
@@ -99,10 +108,7 @@ function bignumToCbor(n: bigint): CborTag {
   return new CborTag(n < 0n ? 3n : 2n, bytesToCbor(bytes));
 }
 
-// Data constants are written from their values. plutus-data would write decoded
-// Data back as the bytes it was read from, which gives the same parameters a
-// different script address. It also writes a bignum as one byte string of any
-// length.
+// The legacy encoding, written from the values. A bignum is cut into chunks.
 function scriptDataToCbor(data: ScriptData): CborObj {
   if (data instanceof DataB) return bytesToCbor(data.bytes);
 
@@ -136,7 +142,7 @@ function scriptDataToCbor(data: ScriptData): CborObj {
   );
 }
 
-class ScriptEncoder extends UPLCEncoder {
+class LegacyScriptEncoder extends UPLCEncoder {
   override encodeConstValue(type: ConstType, value: unknown): void {
     if (type[0] !== ConstTyTag.data) {
       return super.encodeConstValue(type, value);
@@ -151,6 +157,7 @@ class ScriptEncoder extends UPLCEncoder {
  * @param {Uint8Array[]} args - An array of arguments to be applied to the script, each as a Uint8Array.
  * @param {Uint8Array} program - The original Plutus script as a Uint8Array.
  * @param {OutputEncoding} outputEncoding - The desired encoding for the output.
+ * @param {ApplyParamsOptions} options - How to write the data constants.
  * @returns {Uint8Array} The modified Plutus script with applied arguments.
  *
  * @description
@@ -170,6 +177,7 @@ const applyArgsToPlutusScript = (
   args: Uint8Array[],
   program: Uint8Array,
   outputEncoding: OutputEncoding,
+  { legacyEncoding = false }: ApplyParamsOptions,
 ): Uint8Array => {
   const purePlutusBytes = getPurePlutusBytes(program);
   const parsedProgram = parseUPLC(purePlutusBytes, "flat");
@@ -182,7 +190,11 @@ const applyArgsToPlutusScript = (
   }
 
   const encodedProgram = new UPLCProgram(parsedProgram.version, body);
-  const newPlutusScriptBytes = new ScriptEncoder().compile(encodedProgram);
+  // UPLCEncoder writes Data as the bytes it was decoded from
+  const encoder = legacyEncoding
+    ? new LegacyScriptEncoder()
+    : new UPLCEncoder();
+  const newPlutusScriptBytes = encoder.compile(encodedProgram);
   return applyEncoding(newPlutusScriptBytes, outputEncoding);
 };
 
@@ -275,6 +287,7 @@ export const applyParamsToScript = (
   rawScript: string,
   params: object[] | Data[],
   type: PlutusDataType = "Mesh",
+  options: ApplyParamsOptions = {},
 ): string => {
   let plutusParams: PlutusData[] = [];
   switch (type) {
@@ -319,6 +332,7 @@ export const applyParamsToScript = (
       byteParams,
       Buffer.from(rawScript, "hex"),
       "DoubleCBOR",
+      options,
     ),
   ).toString("hex");
 
