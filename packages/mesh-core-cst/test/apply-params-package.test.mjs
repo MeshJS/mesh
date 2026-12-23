@@ -28,7 +28,10 @@ for (const format of ["esm", "cjs"]) {
       const bytes = Buffer.from(Array.from({ length }, (_, i) => i));
       const hex = bytes.toString("hex");
       const result = applyParamsToScript(identity, [hex]);
-      assert.equal(appliedBody(result).argTerm.value.bytes.toString(), hex);
+      assert.equal(
+        Buffer.from(appliedBody(result).arg.value.bytes).toString("hex"),
+        hex,
+      );
     });
   }
 
@@ -37,13 +40,13 @@ for (const format of ["esm", "cjs"]) {
     const param = { alternative: 128, fields: [new Map([[hex, [hex]]])] };
     const first = applyParamsToScript(identity, [param]);
     const result = applyParamsToScript(first, ["1234"]);
-    const { funcTerm, argTerm } = appliedBody(result);
-    const nested = funcTerm.argTerm.value;
+    const { func, arg } = appliedBody(result);
+    const nested = func.arg.value;
     assert.equal(nested.constr, 128n);
     const [pair] = nested.fields[0].map;
-    assert.equal(pair.fst.bytes.toString(), hex);
-    assert.equal(pair.snd.list[0].bytes.toString(), hex);
-    assert.equal(argTerm.value.bytes.toString(), "1234");
+    assert.equal(Buffer.from(pair.fst.bytes).toString("hex"), hex);
+    assert.equal(Buffer.from(pair.snd.list[0].bytes).toString("hex"), hex);
+    assert.equal(Buffer.from(arg.value.bytes).toString("hex"), "1234");
   });
 
   // 2^512 takes 65 bytes: a chunk of 64 and a chunk of 1
@@ -61,7 +64,7 @@ for (const format of ["esm", "cjs"]) {
     test(`${format} preserves the integer script parameter ${name}`, () => {
       const result = applyParamsToScript(identity, [value]);
       assert.ok(result.includes(cbor));
-      assert.equal(appliedBody(result).argTerm.value.int, value);
+      assert.equal(appliedBody(result).arg.value.int, value);
     });
   }
 

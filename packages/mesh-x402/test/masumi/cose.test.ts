@@ -27,7 +27,7 @@ const buildFakeCoseSign1 = (hashed: boolean | undefined): string => {
     new CborBytes(Buffer.from(TERMS_DIGEST, "hex")), // payload
     new CborBytes(Buffer.alloc(64)), // signature (garbage - rejected before crypto verification)
   ]);
-  return Cbor.encode(message).toBuffer().toString("hex");
+  return Buffer.from(Cbor.encode(message)).toString("hex");
 };
 
 describe("verifySellerTermsSignature - COSE hashed-header binding", () => {
