@@ -1,3 +1,4 @@
+import type { ApplyParamsOptions } from "@meshsdk/core-cst";
 import {
   Data,
   IMintingBlueprint,
@@ -37,14 +38,16 @@ export class MintingBlueprint implements IMintingBlueprint {
    * @param compiledCode The raw script CborHex from blueprint.
    * @param params The parameters to apply, in an array.
    * @param paramsType The type of the parameters, default to be Mesh's Data type. It could also be in JSON and raw CBOR.
+   * @param options Set legacyEncoding to get the script Mesh 2.0 and earlier built.
    * @returns The minting blueprint object
    */
   paramScript(
     compiledCode: string,
     params: object[] | Data[],
     paramsType: PlutusDataType = "Mesh",
+    options?: ApplyParamsOptions,
   ): this {
-    const cbor = applyParamsToScript(compiledCode, params, paramsType);
+    const cbor = applyParamsToScript(compiledCode, params, paramsType, options);
     const hash = resolveScriptHash(cbor, this.version);
     this.hash = hash;
     this.cbor = cbor;
@@ -54,9 +57,10 @@ export class MintingBlueprint implements IMintingBlueprint {
   /**
    * Initialize the minting blueprint, with no parameters
    * @param compiledCode The raw script CborHex from blueprint.
+   * @param options Set legacyEncoding to get the script Mesh 2.0 and earlier built.
    * @returns The minting blueprint object
    */
-  noParamScript(compiledCode: string): this {
-    return this.paramScript(compiledCode, []);
+  noParamScript(compiledCode: string, options?: ApplyParamsOptions): this {
+    return this.paramScript(compiledCode, [], "Mesh", options);
   }
 }
