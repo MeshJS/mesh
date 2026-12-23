@@ -253,7 +253,7 @@ describe("TxBuilder: after", () => {
     const tx3 = await buildWith(pay(5), {
       payer: snapshot(funds, change),
       after: tx1,
-      coinSelection: (_, given) => {
+      coinSelection: ({ candidates: given }) => {
         candidates = refsOf(given);
         return given;
       },

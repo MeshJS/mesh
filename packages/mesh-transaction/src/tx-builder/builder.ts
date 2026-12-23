@@ -14,7 +14,6 @@ import type {
   Protocol,
   RedeemerTagType,
   ScriptFailure,
-  TransactionOutputPrototype,
   TransactionPrototype,
 } from "@meshsdk/common";
 import {
@@ -39,14 +38,10 @@ import {
 } from "@meshsdk/core-cst";
 
 import type { AssembledRedeemer, AssembledTx, RedeemerPart } from "./assemble";
-import type {
-  BalanceContext,
-  Balanced,
-  SelectInputs,
-  TxCollateral,
-} from "./balance";
+import type { BalanceContext, Balanced, TxCollateral } from "./balance";
 import type { BuiltTx, BuiltTxJSON } from "./built-tx";
 import type { ChainedTx } from "./chain";
+import type { ChangeSelector, SelectChange } from "./change";
 import type { AnyTxBuildError, PartFailure } from "./errors";
 import type { NetworkEntry } from "./network";
 import type {
@@ -75,21 +70,34 @@ import type {
   TxPlanStore,
 } from "./plan/types";
 import type { GovernanceDeposits } from "./resolve";
+import type {
+  CanSelect,
+  CoinSelector,
+  CollateralSelector,
+  SelectCollateral,
+  SelectInputs,
+  SelectionUse,
+} from "./selection";
 import type { KeyWitness, RawItems, RawTx, Signer } from "./sign";
 import type { TxSigners } from "./witnesses";
 import { abortable, throwIfAborted } from "./abort";
 import { checkPartRepeats, incomplete, unresolvedError } from "./assemble";
 import {
+  answerOf,
   balance,
   COLLATERAL_INPUT_BYTES,
   collateralCandidates,
   countedRefScripts,
+  filteredBy,
+  isConsolidable,
   isPoolShortfall,
+  lacksCollateral,
   lovelaceOnly,
+  NOTHING_FILTERED,
   partsReadRefs,
   partsRefScripts,
   paymentPool,
-  refusedBy,
+  refusesChange,
   totalExUnits,
 } from "./balance";
 import { BlindTx, makeBlindTx } from "./blind-tx";
@@ -102,14 +110,13 @@ import {
   spentByTransactions,
   toKnownUtxos,
 } from "./chain";
+import { withMinCoin } from "./change";
 import { TxBuildError, TxPlanError } from "./errors";
 import {
   checkProtocol,
-  coversMinCoin,
   maxTxBytesOf,
-  outputMinCoin,
   prototypeExUnits,
-  valueSize,
+  withNumbers,
 } from "./fee";
 import { withDefaultGuardrails } from "./guardrails";
 import { auxiliaryDataHashOf, scriptDataHashOf } from "./hashes";
@@ -161,6 +168,7 @@ import {
   resolveParts,
   resolveValidity,
 } from "./resolve";
+import { strategyOf } from "./selection";
 import {
   bodySigners,
   keyWitnessTags,
@@ -251,6 +259,15 @@ export type TxBuilderOptions = {
   costModels?: number[][];
   /** The governance deposits, which `Protocol` does not carry */
   deposits?: GovernanceDeposits;
+  /** How every build chooses its inputs, unless its own options say: see `BuildOptions` */
+  coinSelection?: CoinSelector | SelectInputs;
+  /** How every build chooses its collateral, unless its own options say: see `BuildOptions` */
+  collateralSelection?: CollateralSelector | SelectCollateral;
+  /**
+   * How every build divides its change, unless its own options say: see `BuildOptions`. Not asked
+   * for the consolidation steps of a plan, nor with `sendAllTo`
+   */
+  changeSelection?: ChangeSelector | SelectChange;
   /**
    * The defaults of this builder's plans. The deadlines (`ttlMs`, `expiryMarginMs`,
    * `confirmations`) are copied into a plan when it is made, where its own options do not
@@ -275,7 +292,7 @@ export type TxBuilderOptions = {
    * Where the records of this builder's plans are kept, so that they survive the process:
    * every change of a plan is written before the call returns, the first record before the plan
    * is returned, a delivery before the bytes leave. With a store every plan needs an `id`, its
-   * parts must be data (no redeemer function), and `resume(id)` restores it. Builders
+   * parts must be data (no redeemer or datum function), and `resume(id)` restores it. Builders
    * made by `add` keep the same store. An object with `load` and `save` functions; checked by
    * the constructor.
    */
@@ -376,15 +393,37 @@ export type BuildOptions = {
   /** Who pays and gets the change; a build without one is MISSING_PAYER */
   payer?: Payer;
   /**
-   * Which of the payer's UTxOs may be selected for payment and collateral. UTxOs the parts read
-   * (reference inputs, reference scripts) and script-locked UTxOs are never selected.
+   * Which of the payer's UTxOs may be selected, asked about each for payment, and for collateral
+   * when the transaction needs some: `true`, `false`, or `"last"` for one to take only when the
+   * transaction cannot be made without it. UTxOs the parts read (reference inputs, reference
+   * scripts) and script-locked UTxOs are never selected.
    */
-  canSelect?: (utxo: Utxo) => boolean;
-  /** Replaces the built-in selection (each token from its largest holders, then lovelace) */
-  coinSelection?: SelectInputs;
+  canSelect?: CanSelect;
   /**
-   * Spend every selectable UTxO of the payer and send all that is left over the outputs,
-   * deposits and fee to this address, in several outputs when its tokens exceed `maxValSize`
+   * Chooses the inputs in place of the built-in selection (each token from its largest holders,
+   * then lovelace): a function, or a strategy with a name. In place of the builder's own
+   * `coinSelection`; `null`: the built-in selection
+   */
+  coinSelection?: CoinSelector | SelectInputs | null;
+  /**
+   * Chooses the collateral of a transaction that runs a Plutus script, or what `collateral` parts
+   * leave to add: a function, or a strategy with a name. In place of the builder's own
+   * `collateralSelection`; `null`: the built-in rule, the smallest UTxO without tokens that covers
+   * it and leaves a return worth making, one whose key signs anyway first
+   */
+  collateralSelection?: CollateralSelector | SelectCollateral | null;
+  /**
+   * Divides the change: what to add to outputs of the parts, what outputs to make of it, and
+   * where the rest goes. A function, or a strategy with a name. In place of the builder's own
+   * `changeSelection`; `null`: the built-in rule, all of the change into the output with
+   * `change: true`, else to the payer's change address. Not with `sendAllTo`
+   */
+  changeSelection?: ChangeSelector | SelectChange | null;
+  /**
+   * Spend every selectable UTxO of the payer, those `canSelect` answers `"last"` for among them,
+   * and send all that is left over the outputs, deposits and fee to this address, in several
+   * outputs when its tokens exceed `maxValSize`. Not with an output that has `change: true`; the
+   * builder's own `changeSelection` is not asked
    */
   sendAllTo?: string;
   /**
@@ -513,6 +552,14 @@ export type DeclaredOutputs = {
 
 /** The key `DeclaredOutputs` travels under in the options of a build */
 export const DECLARED_OUTPUTS: unique symbol = Symbol("declared outputs");
+
+/**
+ * The out refs, as `txHash#index`, of the inputs among the parts that a plan put there and the
+ * application did not name: the change of the step before, which a step spends to stand on it, and
+ * an input that keeps a replaced step from being paid twice. They are the payer's, as what
+ * selection takes is. A key of the options that only a plan passes, and the package does not export
+ */
+export const PAYER_INPUTS: unique symbol = Symbol("payer inputs");
 
 /**
  * The key a plan gives `fromCbor` the UTxOs of its own transactions under, read already from
@@ -1101,6 +1148,34 @@ const coinCbor = (lovelace: bigint) => {
   return writer.encodeAsHex();
 };
 
+/** How a build chooses its inputs and divides its change */
+type Strategies = Pick<
+  BuildOptions,
+  "coinSelection" | "collateralSelection" | "changeSelection"
+>;
+
+/**
+ * The functions of the strategies given as options, `null` and none alike
+ * @throws TxBuildError INVALID_OPTION (`coinSelection`, `collateralSelection`, `changeSelection`)
+ */
+const strategiesOf = (options: Strategies) => ({
+  selectInputs: strategyOf<SelectInputs>(
+    "coinSelection",
+    "selectInputs",
+    options.coinSelection ?? undefined,
+  ),
+  selectCollateral: strategyOf<SelectCollateral>(
+    "collateralSelection",
+    "selectCollateral",
+    options.collateralSelection ?? undefined,
+  ),
+  selectChange: strategyOf<SelectChange>(
+    "changeSelection",
+    "selectChange",
+    options.changeSelection ?? undefined,
+  ),
+});
+
 /**
  * Checks the type of every option of a build but `payer`, converts `sendAllTo` to bech32
  * (base58 for Byron), and copies the transactions of `after` and the UTxOs of `knownUtxos` for
@@ -1109,11 +1184,19 @@ const coinCbor = (lovelace: bigint) => {
  */
 const checkBuildOptions = (
   options: BuildOptions,
+  strategies: Strategies,
   maxAfterBytes: number,
   named: ReadonlySet<string>,
   placed?: (placed: PlacedUtxos) => void,
-): { sendAllTo?: string; after: AfterTx[]; knownUtxos: Utxo[] } => {
-  const { canSelect, coinSelection, sendAllTo, signal, trace } = options;
+): {
+  sendAllTo?: string;
+  after: AfterTx[];
+  knownUtxos: Utxo[];
+  selectInputs?: SelectInputs;
+  selectCollateral?: SelectCollateral;
+  selectChange?: SelectChange;
+} => {
+  const { canSelect, sendAllTo, signal, trace } = options;
   const { fee, registeredPools, extraKeyWitnesses } = options;
   if (canSelect !== undefined && typeof canSelect !== "function")
     throw invalidOption(
@@ -1121,11 +1204,13 @@ const checkBuildOptions = (
       canSelect,
       "a function telling whether a UTxO may be selected",
     );
-  if (coinSelection !== undefined && typeof coinSelection !== "function")
+  const { selectInputs, selectCollateral, selectChange } =
+    strategiesOf(strategies);
+  if (sendAllTo !== undefined && selectChange)
     throw invalidOption(
-      "coinSelection",
-      coinSelection,
-      "a function selecting inputs from its candidates",
+      "changeSelection",
+      strategies.changeSelection,
+      "none beside sendAllTo, which sends all that is left to one address",
     );
   if (trace !== undefined && typeof trace !== "function")
     throw invalidOption("trace", trace, "a function taking build events");
@@ -1177,14 +1262,91 @@ const checkBuildOptions = (
     named,
     ...(placed && { placed }),
   });
-  if (sendAllTo === undefined) return { after, knownUtxos };
+  const read = {
+    after,
+    knownUtxos,
+    ...(selectInputs && { selectInputs }),
+    ...(selectCollateral && { selectCollateral }),
+    ...(selectChange && { selectChange }),
+  };
+  if (sendAllTo === undefined) return read;
   if (typeof sendAllTo !== "string")
     throw invalidOption("sendAllTo", sendAllTo, SEND_ALL_TO_ALLOWED);
   try {
-    return { sendAllTo: toAddressText(sendAllTo), after, knownUtxos };
+    return { ...read, sendAllTo: toAddressText(sendAllTo) };
   } catch {
     throw unreadableAddress("sendAllTo", sendAllTo, SEND_ALL_TO_ALLOWED);
   }
+};
+
+/**
+ * Refuses an output with `change: true` in a build with `sendAllTo`: each says where all that is
+ * left goes
+ * @throws TxBuildError INVALID_OPTION (`sendAllTo`)
+ */
+const refuseMarkedSweep = (parts: readonly TxPart[]) => {
+  const marked = parts.find((part) => part.kind === "output" && part.change);
+  if (marked === undefined) return;
+  throw new TxBuildError(
+    "INVALID_OPTION",
+    "invalid sendAllTo: an output of the parts has change: true, and all that is left goes either there or to sendAllTo: drop one of them",
+    {
+      part: marked.kind,
+      ...(marked.label !== undefined && { label: marked.label }),
+      details: {
+        option: "sendAllTo",
+        value: "string",
+        allowed: "none beside an output with change: true",
+      },
+    },
+  );
+};
+
+/**
+ * The strategies of a build: those of its options, else of the builder; `null` in the options is
+ * the built-in one. The builder's own strategy for the change is not for a sweep, which has none
+ */
+export const selectionFor = (
+  builder: Pick<TxBuilder, keyof Strategies>,
+  options: BuildOptions | undefined,
+): Strategies => {
+  const own = options ?? {};
+  const coinSelection =
+    own.coinSelection === undefined ? builder.coinSelection : own.coinSelection;
+  const collateralSelection =
+    own.collateralSelection === undefined
+      ? builder.collateralSelection
+      : own.collateralSelection;
+  const changeSelection =
+    own.changeSelection === undefined && own.sendAllTo === undefined
+      ? builder.changeSelection
+      : own.changeSelection;
+  return {
+    // Anything else that is none is for the check of the options to refuse
+    ...(coinSelection !== null &&
+      coinSelection !== undefined && { coinSelection }),
+    ...(collateralSelection !== null &&
+      collateralSelection !== undefined && { collateralSelection }),
+    ...(changeSelection !== null &&
+      changeSelection !== undefined && { changeSelection }),
+  };
+};
+
+/** A filter that keeps its answers: it is asked once in a build about each UTxO for each use */
+const askedOnce = (canSelect: CanSelect): CanSelect => {
+  const answers = {
+    payment: new Map<string, boolean | "last">(),
+    collateral: new Map<string, boolean | "last">(),
+  };
+  return (utxo, use) => {
+    const key = utxoKey(utxo);
+    let answer = answers[use].get(key);
+    if (answer === undefined) {
+      answer = answerOf(canSelect, utxo, use);
+      answers[use].set(key, answer);
+    }
+    return answer;
+  };
 };
 
 /**
@@ -1541,13 +1703,31 @@ const halved = (units: ExUnitsPrototype, times: number): ExUnitsPrototype => ({
 
 /**
  * Whether what a round refuses may pass at a lower fee: the payer has too little lovelace, and
- * enough of each token, or what is selected for the fee does not fit a transaction or an output
+ * enough of each token; what is selected for the fee does not fit a transaction or an output; or
+ * what becomes of the change left is refused
  */
 const mayBeOverstated = (error: unknown): error is AnyTxBuildError =>
   TxBuildError.is(error, "INSUFFICIENT_FUNDS")
     ? error.details.unit === "lovelace"
     : TxBuildError.is(error, "TX_TOO_LARGE") ||
-      TxBuildError.is(error, "VALUE_TOO_LARGE");
+      TxBuildError.is(error, "VALUE_TOO_LARGE") ||
+      refusesChange(error);
+
+/**
+ * Whether what a round is refused for with the payer's own collateral stands over what it is
+ * refused for once the wallet is asked: a size that a plan mends with fewer inputs, before any
+ * other; else what is more than UTxOs that do not cover the collateral, and the whole of a need
+ * that is less without. An abort, and an error the application's functions throw, are no refusal
+ */
+const stands = (own: unknown, asked: unknown): boolean => {
+  if (!TxBuildError.is(own) || !TxBuildError.is(asked)) return false;
+  if (asked.code === "ABORTED") return false;
+  if (isConsolidable(own) || isConsolidable(asked)) return isConsolidable(own);
+  return (
+    !isPoolShortfall(own) &&
+    (asked.code === "INSUFFICIENT_COLLATERAL" || asked.code === own.code)
+  );
+};
 
 const exceeds = (a: ExUnitsPrototype, b: ExUnitsPrototype) =>
   BigInt(a.mem) > BigInt(b.mem) || BigInt(a.steps) > BigInt(b.steps);
@@ -1656,6 +1836,12 @@ export class TxBuilder {
   >;
   /** The `store` option: where the records of this builder's plans are kept */
   readonly store?: TxPlanStore;
+  /** The `coinSelection` option, as given */
+  readonly coinSelection?: CoinSelector | SelectInputs;
+  /** The `collateralSelection` option, as given */
+  readonly collateralSelection?: CollateralSelector | SelectCollateral;
+  /** The `changeSelection` option, as given */
+  readonly changeSelection?: ChangeSelector | SelectChange;
   /** The shared cache of the provider; every read goes through it */
   private readonly cache?: CachedFetcher;
   /** The parts added with `add`, flat and in order, as they were given; `build` takes them first */
@@ -1676,7 +1862,9 @@ export class TxBuilder {
    *   INVALID_OPTION for a `planDefaults` that is not an object, or names the first of its
    *   members out of range: `ttlMs` or `pollMs` not above 0, `expiryMarginMs` below 0,
    *   `confirmations` not a whole number 0 or more, `resendMs` below the builder's `pollMs`;
-   *   INVALID_OPTION for a `store` without `load` and `save` functions
+   *   INVALID_OPTION for a `store` without `load` and `save` functions;
+   *   INVALID_OPTION for a `coinSelection`, `collateralSelection` or `changeSelection` that is
+   *   neither a function of one argument nor a strategy with a name
    */
   constructor(options: TxBuilderOptions) {
     this.network = resolveNetwork(options?.network);
@@ -1750,6 +1938,11 @@ export class TxBuilder {
     if (options.params) this.params = options.params;
     if (options.costModels) this.costModels = options.costModels;
     this.deposits = { ...options.deposits };
+    strategiesOf(options);
+    if (options.coinSelection) this.coinSelection = options.coinSelection;
+    if (options.collateralSelection)
+      this.collateralSelection = options.collateralSelection;
+    if (options.changeSelection) this.changeSelection = options.changeSelection;
   }
 
   /**
@@ -1956,10 +2149,13 @@ export class TxBuilder {
    *    and none on another. `guardrail: null` refuses it.
    * 3. Balances: selects inputs from the payer's UTxOs, less those `after` spends and with
    *    its change at the payer's change address, that `canSelect` lets it, with `coinSelection`
-   *    when given, returns change to its change address (or sends everything left to
-   *    `sendAllTo`), puts up collateral with a collateral return, and settles the fee. Collateral
-   *    inputs given by parts that do not cover the collateral are topped up from the payer's
-   *    UTxOs, unless `topUpCollateral` is false. With `collateralReturn: false` the collateral
+   *    when given, returns change to its change address (or where an output with `change: true`,
+   *    `changeSelection` or `sendAllTo` says), puts up collateral with a collateral return, chosen
+   *    by `collateralSelection`
+   *    when given, and settles the fee. A withdrawal marked `when: "needed"` is taken only when
+   *    the transaction cannot be made without it. Collateral inputs given by parts that do not
+   *    cover the collateral are topped up from the payer's UTxOs, unless `topUpCollateral` is
+   *    false. With `collateralReturn: false` the collateral
    *    has neither a return nor a total, and is chosen and topped up from UTxOs holding lovelace
    *    alone, at the least cost (see `collateralReturn`). When the payer's UTxOs cannot cover the
    *    collateral and the payer is a CIP-30 api with `getCollateral`, that is called once, and
@@ -2008,7 +2204,12 @@ export class TxBuilder {
     const source = toPayerSource(given);
     // A plan builds through buildList and keeps plain data; only this call makes the object.
     // The object keeps the witnesses of as many other keys as the fee was priced for
-    const built = await this.buildList(source, this.withAdded(parts), options);
+    const built = await this.buildList(
+      source,
+      this.withAdded(parts),
+      options,
+      selectionFor(this, options),
+    );
     // The payer, when it can sign, as a plan's rule takes it: the object's signer when none is
     // named. One whose methods cannot be read is not kept
     let payer: Signer | undefined;
@@ -2604,7 +2805,8 @@ export class TxBuilder {
    *   TX_TOO_LARGE (`cause: "selection"`) for a step that needs more
    *   consolidation steps than the plan allows, whose consolidation step cannot be built, or
    *   leaves no change the step can stand on;
-   *   NOT_SERIALIZABLE on a builder with a store, for a part that holds a redeemer function
+   *   NOT_SERIALIZABLE on a builder with a store, for a part that holds a function, for its
+   *   redeemer or its datum
    * @throws TxPlanError CANNOT_OBSERVE (`noTip`, `noSearch`, `noDepth`, `noValidity`) for a
    *   provider that cannot follow the plan; INVALID_STATE (`pastHorizon`); INVALID_WITNESS
    *   (`wrongBody`) of `fromCbor`, for a transaction built before that holds a signature that
@@ -2699,6 +2901,7 @@ export class TxBuilder {
     source: PayerSource,
     flat: readonly TxPart[],
     options: BuildOptions | undefined,
+    strategies: Strategies = options ?? {},
   ): Promise<BuiltTxData> {
     // The reference scripts the parts spend and read are counted from the UTxOs they hold, then
     // from knownUtxos and from the provider's answers, each before it is read whole: past the
@@ -2720,8 +2923,9 @@ export class TxBuilder {
     // Of knownUtxos only the entries for the out refs the parts name are read; every evaluator is
     // handed the UTxO the build knows of each out ref given there that the transaction names
     const handed = new Set<string>();
-    const { sendAllTo, after, knownUtxos } = checkBuildOptions(
+    const checked = checkBuildOptions(
       options ?? {},
+      strategies,
       afterBound(this.params),
       new Set(
         flat
@@ -2733,9 +2937,21 @@ export class TxBuilder {
         refuseScripts([placed]);
       },
     );
+    const {
+      sendAllTo,
+      after,
+      knownUtxos,
+      selectInputs,
+      selectCollateral,
+      selectChange,
+    } = checked;
+    if (sendAllTo !== undefined) refuseMarkedSweep(flat);
     const declared = (
       options as { [DECLARED_OUTPUTS]?: DeclaredOutputs } | undefined
     )?.[DECLARED_OUTPUTS];
+    const payerInputs = (
+      options as { [PAYER_INPUTS]?: ReadonlySet<string> } | undefined
+    )?.[PAYER_INPUTS];
     // What is read and looked up is checked once found
     checkNetworks(this.network, [
       ...givenPayerEntries(source),
@@ -2756,7 +2972,8 @@ export class TxBuilder {
     // And a collateral return asked for by a part and forbidden by the options
     if (options?.collateralReturn === false) refuseCollateralReturn(timed);
     const { fee, registeredPools, extraKeyWitnesses } = options ?? {};
-    const { canSelect, coinSelection, signal } = options ?? {};
+    const { signal } = options ?? {};
+    const canSelect = options?.canSelect && askedOnce(options.canSelect);
     throwIfAborted(signal);
     const emit = tracer(options?.trace);
     const known = new Map<string, Utxo>();
@@ -2811,6 +3028,8 @@ export class TxBuilder {
     // The copy a part was checked against stays the one the build knows
     for (const utxo of payer.utxos)
       if (!known.has(utxoKey(utxo))) known.set(utxoKey(utxo), utxo);
+    // The caller's functions are handed these very objects, and the build goes on with them
+    freeze([...payer.utxos, ...known.values()]);
     const filled = resolved.map((part) =>
       part.kind === "output" ? withMinCoin(part, params) : part,
     );
@@ -2851,14 +3070,23 @@ export class TxBuilder {
       ...added.map((output) => known.get(utxoKey(output))!),
     ];
     const spentCount = payerUtxos.length - kept.length;
-    // The filter is asked once per build; its answers serve every balancing round
-    const refused = canSelect && refusedBy(canSelect, filled, selectable);
+    // The filter is asked once per build and use, about collateral only when some is put up; its
+    // answers serve every balancing round
+    const filteredFor = (use: SelectionUse) =>
+      filteredBy(canSelect!, filled, selectable, use);
+    const payment = canSelect && filteredFor("payment");
+    const filtered = payment && {
+      payment,
+      collateral:
+        plutus || filled.some((part) => part.kind === "collateral")
+          ? filteredFor("collateral")
+          : NOTHING_FILTERED,
+    };
     emit({
       type: "payer",
       changeAddress: payer.changeAddress,
       utxos: payerUtxos.length,
-      selectable: paymentPool(filled, selectable, refused || undefined).pool
-        .length,
+      selectable: paymentPool(filled, selectable, payment?.refused).pool.length,
     });
     if (fetched.length > 0) emit({ type: "fetched", outRefs: fetched });
 
@@ -2887,9 +3115,13 @@ export class TxBuilder {
       costModels,
       changeAddress: payer.changeAddress,
       utxos: selectable,
-      ...(refused && { refused }),
+      ...(filtered && { filtered }),
       ...(spentCount > 0 && { spentByAfter: spentCount }),
-      ...(coinSelection && { coinSelection }),
+      ...(selectInputs && { coinSelection: selectInputs }),
+      ...(selectCollateral && { collateralSelection: selectCollateral }),
+      ...(selectChange && { changeSelection: selectChange }),
+      ...(payerInputs !== undefined && { payerInputs }),
+      checkOutput: (part) => checkNetworks(this.network, partEntries(part)),
       ...(sendAllTo !== undefined && { sendAllTo }),
       known,
       ...(declared && { scriptSizes: declared.scriptSizes }),
@@ -2902,25 +3134,36 @@ export class TxBuilder {
       onRound: (priced) => emit({ type: "round", ...priced }),
     };
 
-    // The collateral fallback of a CIP-30 payer is asked once per build, and only when the
-    // payer's own UTxOs cannot cover the collateral of a round whose units are settled, alone
-    // or added to the given collateral inputs, which stay
+    // The collateral fallback of a CIP-30 payer is asked once per build, and only when no try to
+    // balance does and the payer's own UTxOs did not cover the collateral of one whose units are
+    // settled, alone or added to the given collateral inputs, which stay. An error that says more
+    // than a lack of collateral stands when it has none, or too little
     let collateralAsked = false;
     const balanceRound = async (roundParts: TxPart[], provisional: boolean) => {
       try {
         return balance(roundParts, { ...context, provisional });
       } catch (error) {
         const { getCollateral } = payerRead;
-        if (collateralAsked || !getCollateral || !isPoolShortfall(error))
+        if (collateralAsked || !getCollateral || !lacksCollateral(error))
           throw error;
         collateralAsked = true;
-        context.collateralPool = await this.collateralFromWallet(
-          getCollateral,
-          roundParts,
-          context,
-          { known, payer: payer.utxos, canSelect, signal, spent: spentByAfter },
-        );
-        return balance(roundParts, { ...context, provisional });
+        try {
+          context.collateralPool = await this.collateralFromWallet(
+            getCollateral,
+            roundParts,
+            context,
+            {
+              known,
+              payer: payer.utxos,
+              canSelect,
+              signal,
+              spent: spentByAfter,
+            },
+          );
+          return balance(roundParts, { ...context, provisional });
+        } catch (asked) {
+          throw stands(error, asked) ? error : asked;
+        }
       }
     };
 
@@ -3118,13 +3361,20 @@ export class TxBuilder {
       known: Map<string, Utxo>;
       /** The payer's UTxOs, as the build read them */
       payer: readonly Utxo[];
-      canSelect?: (utxo: Utxo) => boolean;
+      canSelect?: CanSelect;
       signal?: AbortSignal;
       /** The out refs the transactions of `after` spend, which are never put up */
       spent: ReadonlyMap<string, string>;
     },
   ): Promise<Utxo[]> {
     const { params } = ctx;
+    // Priced without collateral: what is refused so, the wallet's does not mend, and it is not
+    // asked
+    const { fee } = balance(parts, {
+      ...ctx,
+      onRound: undefined,
+      withoutCollateral: true,
+    });
     const stated = parts.find(
       (p): p is Extract<TxPart, { kind: "collateralReturn" }> =>
         p.kind === "collateralReturn",
@@ -3132,13 +3382,11 @@ export class TxBuilder {
     let amount: bigint;
     if (stated !== undefined) amount = BigInt(stated);
     else {
-      // The fee with the collateral it cannot put up left out, and the bytes collateral adds
-      const fee =
+      // With the bytes that collateral adds
+      const most =
         ctx.fee ??
-        balance(parts, { ...ctx, onRound: undefined, lenientCollateral: true })
-          .fee +
-          BigInt(params.minFeeA) * BigInt(collateralBytes(params));
-      amount = (fee * BigInt(params.collateralPercent) + 99n) / 100n;
+        fee + BigInt(params.minFeeA) * BigInt(collateralBytes(params));
+      amount = (most * BigInt(params.collateralPercent) + 99n) / 100n;
       if (amount < 1n) amount = 1n;
     }
     // Collateral inputs given by parts stay, and count as available
@@ -3171,7 +3419,7 @@ export class TxBuilder {
       if (value === undefined || value === null) utxos = [];
       else if (!Array.isArray(value))
         throw new Error("the answer is not a list");
-      else utxos = readPayerUtxos(value);
+      else utxos = freeze(readPayerUtxos(value));
     } catch (error) {
       throw refused(
         `answered with what is not a list of UTxOs: ${errorText(error)}`,
@@ -3191,7 +3439,7 @@ export class TxBuilder {
       this.network,
       utxos.map((utxo) => utxoEntry(utxo)),
     );
-    const candidates = collateralCandidates(
+    const { candidates, last } = collateralCandidates(
       parts,
       utxos.filter((utxo) => !options.spent.has(utxoKey(utxo))),
       options.canSelect,
@@ -3212,13 +3460,21 @@ export class TxBuilder {
     for (const utxo of usable)
       if (!options.known.has(utxoKey(utxo)))
         options.known.set(utxoKey(utxo), utxo);
+    // Those to take last are left out at first, as those of the payer's own UTxOs are
+    if (ctx.filtered && last.size > 0) {
+      const { refused, last: listed } = ctx.filtered.collateral;
+      ctx.filtered = {
+        ...ctx.filtered,
+        collateral: { refused, last: new Set([...listed, ...last]) },
+      };
+    }
     // Those holding tokens go along, for the build to leave out and name in its error
     return candidates;
   }
 
-  /** The `params` option, else the provider's parameters */
+  /** The `params` option, else the provider's parameters, their numbers as numbers */
   private async loadParams(): Promise<Protocol> {
-    if (this.params) return this.params;
+    if (this.params) return withNumbers(this.params);
     const { cache } = this;
     if (!cache) throw noParams("a build");
     let params: Protocol | null | undefined;
@@ -3247,7 +3503,7 @@ export class TxBuilder {
         { details: { parameter: "params" }, cause: error },
       );
     }
-    return params;
+    return withNumbers(params);
   }
 
   /**
@@ -3620,40 +3876,6 @@ const refuseMissingDeposits = (
       },
     );
   }
-};
-
-/** An output with the lovelace it needs filled in, checked against the ledger's limits */
-const withMinCoin = (part: OutputPart, params: Protocol): OutputPart => {
-  const given = part.output.amount.coin;
-  // An output fragment differs from an output only in its optional lovelace
-  const output = structuredClone(part.output) as TransactionOutputPrototype;
-  output.amount.coin = given ?? "0";
-  const required = outputMinCoin(output, params.coinsPerUtxoSize);
-  if (given === undefined) output.amount.coin = required.toString();
-  else if (!coversMinCoin(output, params.coinsPerUtxoSize))
-    throw new TxBuildError(
-      "OUTPUT_BELOW_MIN_COIN",
-      `the output holds ${given} lovelace, less than the ${required} it needs`,
-      {
-        part: part.kind,
-        label: part.label,
-        details: { coin: BigInt(given), minCoin: required },
-      },
-    );
-  const size = valueSize(output.amount);
-  if (size > params.maxValSize)
-    throw new TxBuildError(
-      "VALUE_TOO_LARGE",
-      `the output's value is larger than the ${params.maxValSize} bytes allowed`,
-      {
-        part: part.kind,
-        label: part.label,
-        details: { size, maxValSize: params.maxValSize },
-      },
-    );
-  return given === undefined
-    ? freeze({ ...part, output: output as OutputPart["output"] })
-    : part;
 };
 
 /**

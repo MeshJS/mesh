@@ -2577,6 +2577,24 @@ describe("TxBuilder: a payer the fee estimated before evaluation leaves short", 
     expect(error.details).toMatchObject({ cause: "selection" });
   });
 
+  it("asks coinSelection again for less, told that the fee is no evaluated one", async () => {
+    const least = await leastFor(small);
+    const asked: [need: bigint, feeIsEstimate: boolean][] = [];
+    const { build } = await run(least, small, {
+      coinSelection: ({ need, candidates, feeIsEstimate }) => {
+        asked.push([need.lovelace!, feeIsEstimate]);
+        return candidates;
+      },
+    });
+    expect((await build).tx).toBe(
+      (await (await run(least, small, { stated: true })).build).tx,
+    );
+    const estimates = asked.filter(([, estimate]) => estimate);
+    expect(estimates[0]![0]).toBeGreaterThanOrEqual(ada(3));
+    expect(estimates.length).toBeGreaterThan(1);
+    expect(asked.at(-1)![1]).toBe(false);
+  });
+
   it("is swept", async () => {
     const sweep = async (stated: boolean) => {
       const { build } = await run(ada(5), small, {
@@ -3657,6 +3675,78 @@ describe("TxBuilder: malformed values given or read", () => {
       });
       expect(built.fee).toBe(plain.fee);
     });
+
+    it.each([
+      ["digits", String],
+      ["bigints", BigInt],
+    ])(
+      "builds the same with its whole numbers given as %s, or read from a provider",
+      async (_, form) => {
+        const written = (given: Protocol) =>
+          Object.fromEntries(
+            Object.entries(given).map(([name, value]) => [
+              name,
+              // The price of a byte is a decimal number, whole as it may be
+              Number.isInteger(value) && name !== "minFeeRefScriptCostPerByte"
+                ? form(value as number)
+                : value,
+            ]),
+          ) as unknown as Protocol;
+        const [spent, up] = [utxo(lovelace(ada(40))), utxo(lovelace(ada(5)))];
+        const dust = utxo(lovelace(100_000n));
+        const minting = mint.plutus({
+          script: plutusScript,
+          assets: { aa: 1n },
+          redeemer: { data: mConStr0([]) },
+        });
+        const wish: BuildOptions["changeSelection"] = () => ({
+          create: [{ value: { lovelace: ada(2) }, optional: true }],
+        });
+        const cases: [TxPart[], Omit<BuildOptions, "payer">, number?][] = [
+          [[pay], {}],
+          [[minting], { collateralReturn: false }],
+          [[minting, collateral({ utxo: dust })], {}],
+          [[pay], { changeSelection: wish }],
+          // Wishes that are left out: for the size, and for the fee given
+          [[pay], { changeSelection: wish }, 300],
+          [[pay], { changeSelection: wish, fee: 170_000n }],
+          [
+            [minting],
+            {
+              collateralSelection: ({ candidates }) => candidates.slice(0, 1),
+              coinSelection: ({ candidates, price }) =>
+                candidates.filter((each) => price([each]).enough).slice(0, 1),
+            },
+          ],
+        ];
+        for (const [parts, options, maxTxSize = params.maxTxSize] of cases) {
+          const given = { ...params, maxTxSize };
+          const [plain, ...others] = await Promise.all(
+            [
+              { params: given },
+              { params: written(given) },
+              {
+                provider: {
+                  ...fakeFetcher([]).fetcher,
+                  fetchProtocolParameters: async () => written(given),
+                } as IFetcher,
+              },
+            ].map((source) =>
+              new TxBuilder({
+                network,
+                costModels,
+                evaluator: fakeEvaluator().evaluator,
+                ...source,
+              }).build(parts, {
+                payer: { changeAddress: wallet, utxos: [spent, up] },
+                ...options,
+              }),
+            ),
+          );
+          for (const built of others) expect(built.tx).toBe(plain!.tx);
+        }
+      },
+    );
   });
 
   describe("arguments of the pure functions", () => {

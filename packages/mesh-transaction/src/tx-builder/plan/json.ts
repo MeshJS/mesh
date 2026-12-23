@@ -122,28 +122,34 @@ const describeType = (value: object) =>
       ? "Uint8Array"
       : (value.constructor?.name ?? "object");
 
-/** The redeemer function a part holds, if it holds one */
-const holdsFunction = (part: TxPart | LinkedPart) => {
+/** What a part holds as a function in place of data, if anything */
+const functionOf = (
+  part: TxPart | LinkedPart,
+): "redeemer" | "datum" | undefined => {
+  if (part.kind === "output") return part.datum ? "datum" : undefined;
   const witness = (part as { witness?: { redeemer?: { data?: unknown } } })
     .witness;
   const data = witness?.redeemer?.data as { type?: unknown } | undefined;
-  return data?.type === "deferred";
+  return data?.type === "deferred" ? "redeemer" : undefined;
 };
 
 /**
  * The parts as a record holds them: their own shapes, every `bigint` as its decimal string; a
  * part linked to an earlier step with its `link` as it is
  * @throws TxBuildError NOT_SERIALIZABLE, with the part's kind and label, at the first part that
- *   holds a redeemer function
+ *   holds a function in place of its redeemer or of its datum
  */
 export const encodeParts = (
   parts: readonly (TxPart | LinkedPart)[],
 ): unknown[] =>
   parts.map((part, i) => {
-    if (holdsFunction(part))
+    const held = functionOf(part);
+    if (held !== undefined)
       throw new TxBuildError(
         "NOT_SERIALIZABLE",
-        "the part's redeemer is a function of the final transaction, which cannot be written as data: give the redeemer data as a value to write this plan",
+        held === "redeemer"
+          ? "the part's redeemer is a function of the final transaction, which cannot be written as data: give the redeemer data as a value to write this plan"
+          : "the part's datum is a function of what the output holds, which cannot be written as data: give the datum as a value to write this plan",
         {
           part: part.kind,
           ...(part.label !== undefined && { label: part.label }),
@@ -268,6 +274,17 @@ export const flag = (value: unknown, path: string): boolean => {
   if (typeof value !== "boolean")
     unread(`${path} is ${show(value)}, not true or false`);
   return value as boolean;
+};
+
+/** A mark: a member that is `true` or not there */
+const mark = (value: unknown, path: string): true => {
+  if (value !== true) unread(`${path} is ${show(value)}, not true`);
+  return true;
+};
+
+const needed = (value: unknown, path: string): "needed" => {
+  if (value !== "needed") unread(`${path} is ${show(value)}, not "needed"`);
+  return "needed";
 };
 
 export const texts = (value: unknown, path: string): string[] =>
@@ -848,16 +865,21 @@ const PARTS: Readonly<Record<TxPart["kind"], PartReader>> = {
     read: { address: text, totalCollateral: text },
   },
   output: {
-    members: ["output", "embeddedDatum"],
-    read: { output: outputValue, embeddedDatum: dataVariant },
+    members: ["output", "embeddedDatum", "change"],
+    read: { output: outputValue, embeddedDatum: dataVariant, change: mark },
   },
   mint: {
     members: ["policyId", "assets", "witness"],
     read: { policyId: text, assets: object, witness: witnessValue },
   },
   withdrawal: {
-    members: ["rewardAddress", "amount", "witness"],
-    read: { rewardAddress: text, amount: text, witness: witnessValue },
+    members: ["rewardAddress", "amount", "witness", "when"],
+    read: {
+      rewardAddress: text,
+      amount: text,
+      witness: witnessValue,
+      when: needed,
+    },
   },
   guard: {
     members: ["credential", "witness"],
@@ -1723,7 +1745,7 @@ const encodeBefore = (
 /**
  * The record a store holds, from the record the state machine works on: plain JSON data in the
  * version this library writes
- * @throws TxBuildError NOT_SERIALIZABLE for a part that holds a redeemer function
+ * @throws TxBuildError NOT_SERIALIZABLE for a part that holds a redeemer or datum function
  */
 export const encodePlan = (record: PlanRecord): TxPlanJSON => ({
   kind: "TxPlan",

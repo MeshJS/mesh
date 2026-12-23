@@ -233,7 +233,7 @@ describe.each(VALIDATORS)("The record of a plan on TxEmulator (%s)", (v) => {
       extraKeyWitnesses: 1,
       knownUtxos: known,
       canSelect: () => true,
-      coinSelection: (_need, candidates, { round }) => {
+      coinSelection: ({ candidates, round }) => {
         selections.push(round);
         return candidates;
       },

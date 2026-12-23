@@ -2,29 +2,35 @@ import type { Protocol, TransactionOutputPrototype } from "@meshsdk/common";
 import { Address, CredentialType } from "@meshsdk/core-cst";
 
 import type { AssembledTx } from "./assemble";
+import type { ChangeRound, PlacedChange, SelectChange } from "./change";
 import type { InsufficientFundsDetails } from "./errors";
 import type {
-  Assets,
   CollateralPart,
   CollateralReturnPart,
+  LinkedPart,
   OutputPart,
   OutRef,
   SpendPart,
   TxPart,
   Utxo,
+  WithdrawalPart,
 } from "./parts/types";
+import type {
+  CanSelect,
+  SelectCollateral,
+  SelectInputs,
+  SelectionContext,
+  SelectionPrice,
+  SelectionUse,
+} from "./selection";
 import type { Value } from "./value";
-import { assembleTxPrototype, atMostOne } from "./assemble";
+import { assembleToMeasure, assembleTxPrototype, atMostOne } from "./assemble";
+import { changeMaker, partOutputsOf } from "./change";
 import { TxBuildError } from "./errors";
-import {
-  coversMinCoin,
-  feeForSize,
-  maxTxBytesOf,
-  outputMinCoin,
-  valueSize,
-} from "./fee";
+import { coversMinCoin, feeForSize, outputMinCoin } from "./fee";
 import { compareInputs } from "./ordering";
-import { outRefString } from "./parts/normalize";
+import { freeze, outRefString } from "./parts/normalize";
+import { isPromise } from "./parts/shape";
 import {
   countedScriptSize,
   scriptRefOf,
@@ -32,7 +38,6 @@ import {
   utxoKey,
 } from "./parts/utxo";
 import { inputsOf } from "./resolve";
-import { MAX_TX_BYTES } from "./tx-scan";
 import {
   addValues,
   coinValue,
@@ -40,33 +45,18 @@ import {
   fromMultiAsset,
   subtractValues,
   toAssets,
-  toMultiAsset,
   toValuePrototype,
   valueOf,
 } from "./value";
 import { placeholderWitnesses, pricedSigners } from "./witnesses";
 
-/**
- * Replaces input selection. Called whenever something is missing, with what is missing written
- * as a candidate's `value` is: `lovelace` always there (it may be `0n`), a token only when it
- * is short. It answers with the out refs of the candidates it selects (the candidates
- * themselves will do): each must name a candidate (else INVALID_SELECTION), and a non-empty
- * need must get at least one (else INSUFFICIENT_FUNDS). Until the scripts are evaluated,
- * `context.fee` is an upper estimate, and so is a need of lovelace; when what is selected for it
- * is not enough, or does not fit, the function is called again with lower ones.
- */
-export type SelectInputs = (
-  need: Assets,
-  /** Key-locked payer UTxOs not spent, read, excluded or selected yet */
-  candidates: readonly Utxo[],
-  context: {
-    readonly round: number;
-    readonly selected: readonly Utxo[];
-    readonly fee: bigint;
-    /** The build's protocol parameters, as a frozen copy */
-    readonly params: Protocol;
-  },
-) => readonly OutRef[];
+/** What a filter answered for one use of the payer's UTxOs, as out refs */
+export type Filtered = {
+  /** Never taken */
+  readonly refused: ReadonlySet<string>;
+  /** Taken only when the transaction cannot be made without them */
+  readonly last: ReadonlySet<string>;
+};
 
 export type BalanceContext = {
   params: Protocol;
@@ -78,8 +68,8 @@ export type BalanceContext = {
    * one a collateral part puts up may be selected as an input as well.
    */
   utxos: readonly Utxo[];
-  /** Out refs of the UTxOs selected neither as inputs nor as collateral: a filter refused them */
-  refused?: ReadonlySet<string>;
+  /** What a filter answered of the UTxOs for payment and for collateral */
+  filtered?: { readonly [use in SelectionUse]: Filtered };
   /**
    * How many of the payer's UTxOs are left out of `utxos` because a transaction the build was
    * given as `after` spends them
@@ -92,6 +82,17 @@ export type BalanceContext = {
   collateralPool?: readonly Utxo[];
   /** Selects the inputs in place of the built-in selection */
   coinSelection?: SelectInputs;
+  /** Chooses the collateral in place of the built-in rule, once the scripts are evaluated */
+  collateralSelection?: SelectCollateral;
+  /** Divides the change; without it, or with `sendAllTo`, all of it is the rest */
+  changeSelection?: SelectChange;
+  /**
+   * The inputs among the parts that a plan put there, as `txHash#index`: of the payer, as what
+   * selection takes is
+   */
+  payerInputs?: ReadonlySet<string>;
+  /** Refuses an output `changeSelection` makes at an address of another network */
+  checkOutput?: (part: OutputPart) => void;
   /**
    * Every selectable UTxO is spent, and what is left goes to this address in place of the
    * change address; the outputs it takes are change only when it is the change address
@@ -119,11 +120,8 @@ export type BalanceContext = {
    * calls for: collateral that falls short is then put up as it is rather than rejected
    */
   provisional?: boolean;
-  /**
-   * Collateral that falls short is left out rather than rejected, as in a provisional round, in
-   * a round that only prices the transaction
-   */
-  lenientCollateral?: boolean;
+  /** The transaction is only priced: no collateral is put up but the inputs the parts give */
+  withoutCollateral?: boolean;
   /**
    * `false`: collateral inputs given by parts are used as they are. Otherwise, when they do not
    * cover the collateral, inputs are added to them from the UTxOs collateral is chosen from
@@ -187,33 +185,25 @@ export type Balanced = {
   fee: bigint;
   /** Inputs added to pay for the transaction */
   selected: Utxo[];
-  /**
-   * The output parts of `parts` that return change to the payer's change address: those that
-   * took what was left, unless it was sent to another address
-   */
-  change: OutputPart[];
+  /** The output parts of `parts` that return change to the payer's change address */
+  change: readonly OutputPart[];
   /** The minimum fee of the transaction, with a witness for every key expected to sign */
   minFee: bigint;
   collateral?: BalancedCollateral;
 };
 
-/** A round that settled: its parts, fee, change outputs, minimum fee and collateral */
+/** A round that settled: its parts, fee, change, minimum fee and collateral */
 type Settled = {
   all: TxPart[];
+  size: number;
   fee: bigint;
-  change: OutputPart[];
+  change: PlacedChange;
   minFee: bigint;
   collateral: BalancedCollateral | undefined;
 };
 
 /** Most balancing rounds; each one selects more inputs or raises the fee */
 const MAX_ROUNDS = 50;
-
-/** The largest quantity of lovelace or of a token one output can hold */
-const MAX_QUANTITY = 2n ** 64n - 1n;
-
-/** The largest lovelace quantity, to size values whatever lovelace they end up holding */
-const MAX_COIN = MAX_QUANTITY.toString();
 
 /** The bytes one more collateral input adds to a transaction at most: it and a key witness */
 export const COLLATERAL_INPUT_BYTES = 140;
@@ -246,6 +236,14 @@ export const isKeyLocked = (utxo: Utxo) => {
   if (!address) return false;
   if (address.asByron()) return true;
   return address.getProps().paymentPart?.type === CredentialType.KeyHash;
+};
+
+/** Whose signature a key-locked UTxO takes: the hash of its payment key, or its Byron address */
+const signerOf = (utxo: Utxo): string => {
+  const address = Address.fromString(utxo.address)!;
+  return address.asByron()
+    ? utxo.address
+    : address.getProps().paymentPart!.hash.toString();
 };
 
 /** Whether a UTxO holds lovelace alone, no token */
@@ -308,16 +306,20 @@ export const paymentPool = (
 export const collateralCandidates = (
   parts: readonly TxPart[],
   utxos: readonly Utxo[],
-  canSelect?: (utxo: Utxo) => boolean,
-): Utxo[] => {
+  canSelect?: CanSelect,
+): { candidates: Utxo[]; last: ReadonlySet<string> } => {
   const read = readByParts(parts);
   const seen = new Set<string>();
-  return utxos.filter((utxo) => {
+  const last = new Set<string>();
+  const candidates = utxos.filter((utxo) => {
     const key = utxoKey(utxo);
     if (seen.has(key) || !isKeyLocked(utxo) || read.has(key)) return false;
     seen.add(key);
-    return !canSelect || canSelect(utxo);
+    const answer = !canSelect || answerOf(canSelect, utxo, "collateral");
+    if (answer === "last") last.add(key);
+    return answer !== false;
   });
+  return { candidates, last };
 };
 
 /** Collateral errors raised because the UTxOs collateral is chosen from cannot cover it */
@@ -330,6 +332,16 @@ const poolShortfalls = new WeakSet<object>();
  */
 export const isPoolShortfall = (error: unknown) =>
   typeof error === "object" && error !== null && poolShortfalls.has(error);
+
+/** The errors `balance` ends with when a try of it lacked collateral that a wallet may give */
+const uncovered = new WeakSet<object>();
+
+/**
+ * Whether other UTxOs to choose collateral from, as a wallet gives them, may do for what `balance`
+ * refused with this error
+ */
+export const lacksCollateral = (error: unknown) =>
+  typeof error === "object" && error !== null && uncovered.has(error);
 
 /**
  * What balancing knew of a round that was larger than the ledger allows: the inputs selection
@@ -357,23 +369,64 @@ export const oversizedRoundOf = (error: unknown): OversizedRound | undefined =>
     : undefined;
 
 /**
- * The out refs of the UTxOs a filter refuses, asking it once about each UTxO it could let be
- * selected: key-locked and not read by a part, those collateral parts put up among them. What
- * the filter throws is not caught.
+ * Whether a step's failed build is one consolidation serves: TX_TOO_LARGE raised by balancing
+ * because of what selection added (`details.cause: "selection"`), and not in a sweep
+ * (`sendAllTo`). Never for `"parts"` or another error.
  */
-export const refusedBy = (
-  canSelect: (utxo: Utxo) => boolean,
+export const isConsolidable = (error: unknown): boolean =>
+  TxBuildError.is(error, "TX_TOO_LARGE") &&
+  error.details.cause === "selection" &&
+  oversizedRoundOf(error) !== undefined;
+
+/**
+ * What a filter answers of a UTxO for one use
+ * @throws TxBuildError INVALID_OPTION for a text other than `"last"` and for a promise, which
+ *   would each let every UTxO through
+ */
+export const answerOf = (
+  canSelect: CanSelect,
+  utxo: Utxo,
+  use: SelectionUse,
+): boolean | "last" => {
+  const answer: unknown = canSelect(utxo, use);
+  if (answer === "last") return answer;
+  if (typeof answer === "string" || isPromise(answer))
+    throw new TxBuildError(
+      "INVALID_OPTION",
+      `invalid canSelect: it must return true, false or "last"; it returned ${typeof answer === "string" ? "another text" : "a promise"}`,
+      {
+        details: {
+          option: "canSelect",
+          value: typeof answer,
+          allowed: 'a function returning true, false or "last"',
+        },
+      },
+    );
+  return Boolean(answer);
+};
+
+/**
+ * What a filter answers for one use, asking it once about each UTxO it could let be selected:
+ * key-locked and not read by a part, those collateral parts put up among them. What the filter
+ * throws is not caught.
+ */
+export const filteredBy = (
+  canSelect: CanSelect,
   parts: readonly TxPart[],
   utxos: readonly Utxo[],
-): Set<string> => {
+  use: SelectionUse,
+): Filtered => {
   const read = readByParts(parts);
   const refused = new Set<string>();
+  const last = new Set<string>();
   for (const utxo of utxos) {
     const key = utxoKey(utxo);
     if (!isKeyLocked(utxo) || read.has(key)) continue;
-    if (!canSelect(utxo)) refused.add(key);
+    const answer = answerOf(canSelect, utxo, use);
+    if (answer === false) refused.add(key);
+    else if (answer === "last") last.add(key);
   }
-  return refused;
+  return { refused, last };
 };
 
 /** Lovelace deposited and refunded by a part */
@@ -481,206 +534,6 @@ const shortfallOf = (value: Value): Value => {
 
 const isEmpty = (value: Value) => value.coin === 0n && value.assets.size === 0;
 
-/** Bytes of a CBOR head carrying a number: an integer's value, or a string's or a map's length */
-const headBytes = (n: bigint): number =>
-  n < 24n ? 1 : n < 0x100n ? 2 : n < 0x10000n ? 3 : n < 0x100000000n ? 5 : 9;
-
-/** Bytes of a CBOR byte string written from hex: its head and its bytes */
-const hexStringBytes = (hex: string): number => {
-  const length = Math.ceil(hex.length / 2);
-  return headBytes(BigInt(length)) + length;
-};
-
-/** Bytes of a value's array head and of its lovelace, the most an output can hold */
-const VALUE_HEAD_BYTES = 1 + headBytes(BigInt(MAX_COIN));
-
-/** Hex characters of a policy id at the start of a unit */
-const POLICY_HEX = 56;
-
-/**
- * What a bundle's size is worked out from: how many policies it holds, its last policy and how
- * many of its tokens that one has, and the bytes of everything else but the value's heads: the
- * policy ids, the names, the quantities, and the heads of the maps of names of the policies
- * before the last
- */
-type BundleBytes = {
-  policies: number;
-  policy: string;
-  inPolicy: number;
-  bytes: number;
-};
-
-const NO_BYTES: BundleBytes = {
-  policies: 0,
-  policy: "",
-  inPolicy: 0,
-  bytes: 0,
-};
-
-/** A bundle's figures with one more token, which sorts after all of its own */
-const withToken = (
-  bundle: BundleBytes,
-  unit: string,
-  quantity: bigint,
-): BundleBytes => {
-  const policy = unit.slice(0, POLICY_HEX);
-  // A negative quantity is written as -1 - n, which takes no more bytes than its magnitude
-  const token =
-    hexStringBytes(unit.slice(POLICY_HEX)) +
-    headBytes(quantity < 0n ? -quantity : quantity);
-  if (bundle.policies > 0 && policy === bundle.policy)
-    return {
-      ...bundle,
-      inPolicy: bundle.inPolicy + 1,
-      bytes: bundle.bytes + token,
-    };
-  return {
-    policies: bundle.policies + 1,
-    policy,
-    inPolicy: 1,
-    bytes:
-      bundle.bytes +
-      (bundle.policies > 0 ? headBytes(BigInt(bundle.inPolicy)) : 0) +
-      hexStringBytes(policy) +
-      token,
-  };
-};
-
-/**
- * A bundle's size, never below the size of its value serialized with the most lovelace: the
- * array head, the lovelace, the head of the map of policies, and the head of the last policy's
- * map of names, beside the bytes counted as tokens are added. Each head is the size its count
- * takes; quantities at the size of their magnitude, names and ids rounded up to whole bytes.
- */
-const bundleBytes = (bundle: BundleBytes): number =>
-  VALUE_HEAD_BYTES +
-  headBytes(BigInt(bundle.policies)) +
-  bundle.bytes +
-  headBytes(BigInt(bundle.inPolicy));
-
-/**
- * VALUE_TOO_LARGE for a token the inputs bring more of than one output can hold: no output can
- * take it, however the tokens are split. Its size is that of a value holding the token alone,
- * the quantity written as a CBOR big number
- */
-const tooMuchOf = (unit: string, quantity: bigint, maxValSize: number) =>
-  new TxBuildError(
-    "VALUE_TOO_LARGE",
-    `token ${unit} comes to ${quantity} over the transaction's inputs, more than one output can hold (${MAX_QUANTITY}); spend fewer of the UTxOs that hold it: leave some out with canSelect, or name the inputs to spend`,
-    {
-      details: {
-        size:
-          bundleBytes(withToken(NO_BYTES, unit, 0n)) +
-          hexStringBytes(quantity.toString(16)),
-        maxValSize,
-      },
-    },
-  );
-
-/**
- * Splits tokens into bundles each fitting in an output, in unit order so that a policy's tokens
- * stay together as far as possible. A bundle fits when its value, with the most lovelace an
- * output can hold, takes at most `maxValSize` bytes; a token that does not fit on its own, or
- * whose quantity is more than an output can hold, is VALUE_TOO_LARGE.
- *
- * In one pass: the bundle's size is estimated as tokens are added, never below its serialized
- * size, and the bundle is serialized to be measured only when the estimate is above
- * `maxValSize`.
- */
-export const bundleTokens = (
-  assets: ReadonlyMap<string, bigint>,
-  maxValSize: number,
-): Map<string, bigint>[] => {
-  const bundles: Map<string, bigint>[] = [];
-  let current = new Map<string, bigint>();
-  let figures = NO_BYTES;
-  const sizeOf = (multiasset: ReturnType<typeof toMultiAsset>) =>
-    valueSize({ coin: MAX_COIN, multiasset });
-  // The serialized size of the current bundle with one more token, which sorts after its own
-  const sizeWith = (unit: string, quantity: bigint) => {
-    const multiasset = toMultiAsset(current) ?? {};
-    (multiasset[unit.slice(0, POLICY_HEX)] ??= {})[unit.slice(POLICY_HEX)] =
-      quantity.toString();
-    return sizeOf(multiasset);
-  };
-  for (const unit of Array.from(assets.keys()).sort()) {
-    const quantity = assets.get(unit)!;
-    // Quantities are sums over inputs: this is where one first has to fit an output
-    if (quantity > MAX_QUANTITY) throw tooMuchOf(unit, quantity, maxValSize);
-    const grown = withToken(figures, unit, quantity);
-    if (
-      current.size > 0 &&
-      bundleBytes(grown) > maxValSize &&
-      sizeWith(unit, quantity) > maxValSize
-    ) {
-      bundles.push(current);
-      current = new Map([[unit, quantity]]);
-      figures = withToken(NO_BYTES, unit, quantity);
-    } else {
-      current.set(unit, quantity);
-      figures = grown;
-    }
-    if (current.size === 1 && bundleBytes(figures) > maxValSize) {
-      const size = sizeOf(toMultiAsset(current));
-      if (size > maxValSize)
-        throw new TxBuildError(
-          "VALUE_TOO_LARGE",
-          `token ${unit} does not fit in an output on its own`,
-          { details: { size, maxValSize } },
-        );
-    }
-  }
-  if (current.size > 0) bundles.push(current);
-  return bundles;
-};
-
-/**
- * The outputs change holding these tokens takes, each holding the least lovelace it needs: one
- * output per bundle of tokens that fits, or one without tokens when there are none
- */
-const leastChange = (
-  assets: Map<string, bigint>,
-  address: string,
-  params: Protocol,
-) => {
-  const bundles =
-    assets.size > 0 ? bundleTokens(assets, params.maxValSize) : [];
-  const outputs: TransactionOutputPrototype[] = (
-    bundles.length > 0 ? bundles : [new Map<string, bigint>()]
-  ).map((bundle) => {
-    const multiasset = toMultiAsset(bundle);
-    return {
-      address,
-      amount: { coin: "0", ...(multiasset && { multiasset }) },
-    };
-  });
-  const mins = outputs.map((o) => outputMinCoin(o, params.coinsPerUtxoSize));
-  outputs.forEach((o, i) => {
-    o.amount.coin = mins[i]!.toString();
-  });
-  return { outputs, mins, needed: mins.reduce((a, b) => a + b, 0n) };
-};
-
-/**
- * Outputs returning the change to the change address: one, or more when its tokens do not fit
- * in one. Each holds the least lovelace it needs, the first one the rest. Returns the lovelace
- * missing when the change cannot cover that.
- */
-const makeChange = (
-  change: Value,
-  address: string,
-  params: Protocol,
-): TransactionOutputPrototype[] | { missing: bigint } => {
-  if (isEmpty(change)) return [];
-  const { outputs, mins, needed } = leastChange(change.assets, address, params);
-  if (change.coin < needed) return { missing: needed - change.coin };
-  outputs[0]!.amount.coin = (mins[0]! + change.coin - needed).toString();
-  // The extra lovelace can only lengthen the first output's encoding by a few bytes
-  if (!coversMinCoin(outputs[0]!, params.coinsPerUtxoSize))
-    return { missing: outputMinCoin(outputs[0]!, params.coinsPerUtxoSize) };
-  return outputs;
-};
-
 const spendPart = (utxo: Utxo): SpendPart => ({
   kind: "spend",
   input: { transaction_id: utxo.txHash, index: utxo.outputIndex },
@@ -688,14 +541,330 @@ const spendPart = (utxo: Utxo): SpendPart => ({
   witness: { type: "key" },
 });
 
-const outputPart = (output: TransactionOutputPrototype): OutputPart => ({
-  kind: "output",
-  output: output as OutputPart["output"],
-});
+/** No change at all */
+const NO_CHANGE: PlacedChange = {
+  replaced: new Map(),
+  created: [],
+  own: [],
+  optional: [],
+};
+
+/** What a filter says of a use it is not asked about */
+export const NOTHING_FILTERED: Filtered = {
+  refused: new Set(),
+  last: new Set(),
+};
+
+/** The out refs a use may not take: those refused and, until they are let in, the last ones */
+const keptOut = (
+  { refused, last }: Filtered,
+  lastLetIn: boolean,
+): ReadonlySet<string> =>
+  lastLetIn || last.size === 0 ? refused : new Set([...refused, ...last]);
+
+/** How a try to balance takes the UTxOs a filter answered `"last"` for */
+type LastUtxos = {
+  /** For payment: not at all, after every other UTxO, or as any other */
+  readonly payment: "none" | "after" | "any";
+  /** For collateral: whether they may be put up */
+  readonly collateral: boolean;
+};
+
+const NO_KEYS: ReadonlySet<string> = new Set();
+
+/** Whether a transaction has this part only when it cannot be made without it */
+const isWhenNeeded = (part: TxPart): part is WithdrawalPart =>
+  part.kind === "withdrawal" && part.when === "needed";
+
+/** Whether a part is an output that takes all the change to another address than the payer's */
+export const goesElsewhere = (
+  part: TxPart | LinkedPart,
+  changeAddress: string,
+) =>
+  part.kind === "output" &&
+  part.change === true &&
+  part.output.address !== changeAddress;
+
+/** What a try to balance leaves out, or takes last, of what is only taken when needed */
+type Attempt = {
+  readonly last: LastUtxos;
+  /** The withdrawals it leaves out */
+  readonly without: ReadonlySet<TxPart>;
+  /** The payer's UTxOs kept from paying for the collateral, as out refs */
+  readonly kept?: ReadonlySet<string>;
+};
+
+/** Whether an error says `collateralSelection` put up more UTxOs than a transaction takes */
+const isTooManyPutUp = (error: unknown): boolean =>
+  TxBuildError.is(error, "INVALID_SELECTION") &&
+  error.details.reason === "tooManyCollateral";
+
+/** Whether an error says there is no collateral: too little, or more than a transaction takes */
+const isNoCollateral = (error: unknown): boolean =>
+  TxBuildError.is(error, "INSUFFICIENT_COLLATERAL") || isTooManyPutUp(error);
+
+/** How many answers of `collateralSelection` are kept from paying, one after another */
+const MAX_KEPT = 5;
+
+/**
+ * By the error that says `collateralSelection` put up nothing beside the inputs selected: what it
+ * puts up when none is, as out refs, some of the candidates left out
+ */
+const wouldPutUp = new WeakMap<
+  object,
+  (without: ReadonlySet<string>) => readonly string[]
+>();
+
+/** A question to `collateralSelection`: what it would put up with these candidates left out */
+type Question = {
+  readonly ask: (without: ReadonlySet<string>) => readonly string[];
+  readonly without: ReadonlySet<string>;
+};
+
+/**
+ * Whether an error refuses what becomes of the change, which is another at a lower fee or with
+ * other inputs: too little is left for an output of it, for what `changeSelection` makes of it, or
+ * for an output of it that a redeemer asks for
+ */
+export const refusesChange = (error: unknown): boolean =>
+  TxBuildError.is(error, "OUTPUT_BELOW_MIN_COIN") ||
+  (TxBuildError.is(error, "INVALID_OPTION") &&
+    error.details.option === "changeSelection") ||
+  (TxBuildError.is(error, "INVALID_SELECTION") &&
+    (error.details.reason === "payerFunds" ||
+      error.details.reason === "beyondChange")) ||
+  (TxBuildError.is(error, "INVALID_REDEEMER") &&
+    error.details.reason === "noSuchOutput");
+
+/**
+ * Whether an error refuses what the application gives: its fee, its collateral, or what it makes of
+ * the change
+ */
+const refusesGiven = (error: unknown): boolean =>
+  TxBuildError.is(error, "FEE_TOO_LOW") ||
+  (TxBuildError.is(error, "INSUFFICIENT_COLLATERAL") &&
+    !isPoolShortfall(error)) ||
+  refusesChange(error);
+
+/**
+ * Whether an error says that the UTxOs collateral is chosen from do not do: they do not cover it,
+ * or `collateralSelection` puts up more of them than a transaction takes
+ */
+const isLack = (error: unknown): boolean =>
+  isPoolShortfall(error) || isTooManyPutUp(error);
+
+/** Whether a transaction is too large with the inputs selected: fewer or others may do */
+const isOversized = (error: unknown): boolean =>
+  (oversizedRoundOf(error)?.selected.length ?? 0) > 0;
+
+/** The same of a transaction or of a value in it: other inputs may bring fewer tokens */
+const isTooLarge = (error: unknown): boolean =>
+  isOversized(error) || TxBuildError.is(error, "VALUE_TOO_LARGE");
+
+/** Whether a redeemer asks for an input the transaction does not spend, and that is none of these */
+const asksForOther = (error: unknown, kept: readonly string[]): boolean =>
+  TxBuildError.is(error, "INVALID_REDEEMER") &&
+  error.details.reason === "notAnInput" &&
+  !kept.includes(error.details.ref ?? "");
+
+/** Whether an error refuses one try to balance: with other inputs or collateral, another may do */
+const refusesTry = (error: unknown): boolean =>
+  TxBuildError.is(error, "INSUFFICIENT_FUNDS") ||
+  TxBuildError.is(error, "TX_TOO_LARGE") ||
+  isTooLarge(error) ||
+  isLack(error) ||
+  refusesGiven(error) ||
+  (TxBuildError.is(error, "INVALID_REDEEMER") &&
+    error.details.reason === "notAnInput");
+
+/**
+ * One try to balance, and when `collateralSelection` puts up nothing beside the inputs selected,
+ * the same with what it would put up kept from paying, one answer after another. When none does,
+ * the error is that of the first try
+ * @param onRefused Told of each try with an answer kept that is refused for a size that a plan
+ *   mends, or for what the application gives, which that error does not say
+ */
+const balanceApart = (
+  parts: readonly TxPart[],
+  ctx: BalanceContext,
+  attempt: Attempt,
+  onRefused: (error: unknown) => void,
+): Balanced => {
+  try {
+    return balanceWith(parts, ctx, attempt);
+  } catch (error) {
+    const alone = wouldPutUp.get(error as object);
+    // A sweep spends every UTxO: none is kept
+    if (!alone || ctx.sendAllTo !== undefined) throw error;
+    const tried = new Set<string>();
+    /** For the more that the inputs taken in place of those kept call for */
+    const more: Question[] = [];
+    /** Without the UTxOs of its answers so far */
+    const next: Question[] = [{ ask: alone, without: NO_KEYS }];
+    /** Without one UTxO of such an answer of several: the others may do */
+    const partly: Question[] = [];
+    /** The same of any other answer, and for more without what the last try was asked without */
+    const later: Question[] = [];
+    while (tried.size < MAX_KEPT) {
+      const list = [more, next, partly, later].find(({ length }) => length > 0);
+      if (!list) break;
+      const { ask, without } = list.shift()!;
+      const kept = ask(without);
+      if (kept.length === 0) continue;
+      const askedWithout = (keys: readonly string[]): Question => ({
+        ask,
+        without: new Set([...without, ...keys]),
+      });
+      if (list === next) next.push(askedWithout(kept));
+      const answer = [...kept].sort().join();
+      if (tried.has(answer)) continue;
+      tried.add(answer);
+      if (kept.length > 1)
+        (list === next ? partly : later).push(
+          ...kept.map((key) => askedWithout([key])),
+        );
+      try {
+        return balanceWith(parts, ctx, { ...attempt, kept: new Set(kept) });
+      } catch (again) {
+        if (!refusesTry(again)) throw again;
+        if (
+          isConsolidable(again) ||
+          refusesGiven(again) ||
+          asksForOther(again, kept)
+        )
+          onRefused(again);
+        const askMore = wouldPutUp.get(again as object);
+        if (!askMore) continue;
+        more.push({ ask: askMore, without: NO_KEYS });
+        if (without.size > 0) later.push({ ask: askMore, without });
+      }
+    }
+    throw error;
+  }
+};
 
 /**
  * Balances resolved parts whose redeemers all carry execution units, and whose outputs all
- * hold their lovelace: selects inputs, makes change, puts up collateral and settles the fee.
+ * hold their lovelace. What is to be taken only when needed is left out at first, and let in for
+ * what fails without it, in this order: for collateral the UTxOs a filter answered `"last"` for,
+ * when the others do not cover it or the transaction is too large; the withdrawals marked so, one
+ * after another; and for payment those UTxOs, after the others when the funds are short, and as any
+ * other when that does not do, when the transaction, or a value in it, is too large, or when those
+ * selected still leave `collateralSelection` nothing to put up, or only more than a transaction
+ * takes. A try with something let in may be refused for what the application gives: the next goes on
+ * for what the tries before it lacked. No such withdrawal is let in while an output with
+ * `change: true` is at another address than the payer's: as no UTxO of the payer is selected then,
+ * what the parts name pays by itself.
+ */
+export const balance = (
+  parts: readonly TxPart[],
+  ctx: BalanceContext,
+): Balanced => {
+  const { payment, collateral } = ctx.filtered ?? {
+    payment: NOTHING_FILTERED,
+    collateral: NOTHING_FILTERED,
+  };
+  const whenNeeded = parts.filter(isWhenNeeded);
+  /** Those that may be let in: of accounts that hold something */
+  const letIn = parts.some((part) => goesElsewhere(part, ctx.changeAddress))
+    ? []
+    : whenNeeded.filter((part) => BigInt(part.amount!) > 0n);
+  let last: LastUtxos = { payment: "none", collateral: false };
+  /** The withdrawals left out so far */
+  let without = new Set<TxPart>(whenNeeded);
+  // What to let in next follows from all the tries so far, not from the last alone:
+  /** Whether one lacked the funds, or left `collateralSelection` nothing that does */
+  let short = false;
+  /**
+   * Whether one may do with other inputs: it was too large, left it nothing that does, or took
+   * those to take last after the others
+   */
+  let others = false;
+  /** Whether one lacked collateral: when no try does, a wallet is asked for some */
+  let lacked = false;
+  // When no try does, the first of these there is stands, before the error of the last one:
+  /** The first error of size that a plan mends with fewer inputs */
+  let consolidable: unknown;
+  /** The same of a try with an answer kept from paying */
+  let consolidableApart: unknown;
+  /** The first other error of size */
+  let tooLarge: unknown;
+  /**
+   * The first refusal of what the application gives, by a try with an answer kept from paying, or
+   * for what comes once the collateral is put up: it did not lack that
+   */
+  let refused: unknown;
+  /** The first lack of collateral with the UTxOs to take last let in for it */
+  let lack: unknown;
+  for (;;) {
+    try {
+      return balanceApart(parts, ctx, { last, without }, (error) => {
+        if (isConsolidable(error)) consolidableApart ??= error;
+        else refused ??= error;
+      });
+    } catch (error) {
+      // What other inputs or collateral cannot help is told as it is
+      if (!refusesTry(error)) throw error;
+      // The inputs took what collateralSelection would put up, or it puts up too many of those they
+      // leave: more to pay with may spare it
+      const tookAll =
+        ctx.sendAllTo === undefined &&
+        (wouldPutUp.has(error as object) || isTooManyPutUp(error));
+      short ||= TxBuildError.is(error, "INSUFFICIENT_FUNDS") || tookAll;
+      others ||= isTooLarge(error) || tookAll || last.payment === "after";
+      lacked ||= isLack(error);
+      /** Whether the UTxOs to take last may be put up next, as the others did not do */
+      const putUpNext =
+        !last.collateral &&
+        collateral.last.size > 0 &&
+        (isLack(error) || TxBuildError.is(error, "TX_TOO_LARGE"));
+      if (isConsolidable(error)) consolidable ??= error;
+      else if (isTooLarge(error)) tooLarge ??= error;
+      else if (isLack(error)) {
+        if (!putUpNext) lack ??= error;
+      } else if (
+        TxBuildError.is(error, "FEE_TOO_LOW") ||
+        TxBuildError.is(error, "INVALID_REDEEMER")
+      )
+        refused ??= error;
+
+      const withdrawal =
+        short || others ? letIn.find((part) => without.has(part)) : undefined;
+      /** How the UTxOs to take last may pay next, if they do not already */
+      const next =
+        payment.last.size === 0 || ctx.sendAllTo !== undefined
+          ? undefined
+          : short && last.payment === "none"
+            ? "after"
+            : others && last.payment !== "any"
+              ? "any"
+              : undefined;
+      if (putUpNext) last = { ...last, collateral: true };
+      // Other inputs may do without the collateral the UTxOs to take last were let in for
+      else if (withdrawal) {
+        without.delete(withdrawal);
+        last = { ...last, collateral: false };
+      } else if (next) {
+        last = { payment: next, collateral: false };
+        // The withdrawals did not do: these UTxOs may do without them
+        without = new Set(whenNeeded);
+      } else {
+        const told =
+          consolidable ??
+          consolidableApart ??
+          tooLarge ??
+          refused ??
+          lack ??
+          error;
+        if (lacked) uncovered.add(told as object);
+        throw told;
+      }
+    }
+  }
+};
+
+/**
+ * One try to balance: selects inputs, makes change, puts up collateral and settles the fee.
  *
  * Each round works out what is missing with the current fee and selects inputs for it; once
  * nothing is, it makes change, puts up collateral and prices the transaction with placeholder
@@ -703,17 +872,30 @@ const outputPart = (output: TransactionOutputPrototype): OutputPart => ({
  * A transaction that settled above its minimum fee, because a later round made it smaller, is
  * priced once more at that minimum, and kept so when it still settles there.
  */
-export const balance = (
-  parts: readonly TxPart[],
+const balanceWith = (
+  all: readonly TxPart[],
   ctx: BalanceContext,
+  { last, without, kept = NO_KEYS }: Attempt,
 ): Balanced => {
   const { params } = ctx;
+  const parts = all.filter((part) => !without.has(part));
+  const { maxTxSize, maxCollateralInputs: maxCollateral } = params;
   const runsPlutus = parts.some(
     (p) => "witness" in p && p.witness.type === "plutus",
   );
   const givenCollateral = parts.filter(
     (p): p is CollateralPart => p.kind === "collateral",
   );
+  const beyond = givenCollateral[maxCollateral];
+  if (beyond)
+    throw new TxBuildError(
+      "INVALID_COLLATERAL",
+      `${givenCollateral.length} collateral inputs are given, and a transaction puts up at most ${maxCollateral}`,
+      {
+        part: beyond.kind,
+        ...(beyond.label !== undefined && { label: beyond.label }),
+      },
+    );
   // Every given return is checked, not the first taken: a second one would be left out
   // unseen, whether or not collateral is put up
   const givenReturn = atMostOne(
@@ -745,16 +927,83 @@ export const balance = (
     parts.flatMap((p) => (p.kind === "spend" ? [utxoKey(p.utxo!)] : [])),
   );
   const read = readByParts(parts);
-  const refused = ctx.refused ?? new Set<string>();
-  // Where what is left goes: the change address, or the address everything is sent to
-  const changeTo = ctx.sendAllTo ?? ctx.changeAddress;
+  const filtered = ctx.filtered;
+  const forPayment = filtered?.payment ?? NOTHING_FILTERED;
+  const forCollateral = filtered?.collateral ?? NOTHING_FILTERED;
+  // Handed to the caller's functions as they are, call after call
+  const partInputs = freeze(
+    core.flatMap((part) =>
+      part.kind === "spend"
+        ? [
+            {
+              utxo: part.utxo!,
+              from: ctx.payerInputs?.has(utxoKey(part.utxo!))
+                ? ("selection" as const)
+                : ("part" as const),
+              ...(part.label !== undefined && { label: part.label }),
+            },
+          ]
+        : [],
+    ),
+  );
+  const outputParts = core.filter((p): p is OutputPart => p.kind === "output");
+  const partOutputs = freeze(partOutputsOf(outputParts));
+  /** What the builder took from the payer beside the inputs selection adds */
+  const payerPays = partInputs.some(({ from }) => from === "selection")
+    ? "the plan put UTxOs of the payer among the inputs"
+    : parts.some(isWhenNeeded)
+      ? "rewards were withdrawn because they were needed"
+      : undefined;
+  const feeIsEstimate = ctx.provisional === true && ctx.fee === undefined;
+  const changes = changeMaker({
+    outputs: outputParts,
+    params,
+    changeAddress: ctx.changeAddress,
+    ...(payerPays !== undefined && { payerPays }),
+    ...(ctx.sendAllTo !== undefined && { sendAllTo: ctx.sendAllTo }),
+    ...(ctx.changeSelection &&
+      ctx.sendAllTo === undefined && { selectChange: ctx.changeSelection }),
+    contextOf: ({ round, fee, selected }) => {
+      const taken = new Set([...spent, ...selected.map(utxoKey)]);
+      return {
+        changeAddress: ctx.changeAddress,
+        inputs: [
+          ...partInputs,
+          ...selected.map((utxo) => ({ utxo, from: "selection" as const })),
+        ],
+        outputs: partOutputs,
+        unspent: ctx.utxos
+          .filter((utxo) => !taken.has(utxoKey(utxo)))
+          .sort(byOutRef),
+        round,
+        fee,
+        feeIsEstimate,
+        params: selectionParams(),
+      };
+    },
+    check: (part) => ctx.checkOutput?.(part),
+  });
   // The UTxOs selection may take, and why the others may not, each counted once
-  const { pool, counts } = paymentPool(
+  const { pool: selectable, counts } = paymentPool(
     parts,
     ctx.utxos,
-    refused,
+    // A sweep spends every UTxO that may be spent
+    new Set([
+      ...keptOut(
+        forPayment,
+        last.payment !== "none" || ctx.sendAllTo !== undefined,
+      ),
+      ...kept,
+    ]),
     ctx.spentByAfter,
   );
+  // Change that goes to another address than the payer's is of the inputs the parts name: nothing
+  // of the payer is added to it
+  const pool = changes.elsewhere ? [] : selectable;
+  if (changes.elsewhere) counts.selectable = 0;
+  /** Whether a UTxO is taken only after the others */
+  const isLate = (utxo: Utxo) =>
+    last.payment === "after" && forPayment.last.has(utxoKey(utxo));
   const selected: Utxo[] = [];
   const selectedKeys = new Set<string>();
   const select = (utxo: Utxo) => {
@@ -763,6 +1012,98 @@ export const balance = (
   };
 
   let fee = ctx.fee ?? 0n;
+  /** Up to which position `changeSelection` may have wishes: less once they take too much room */
+  let wishesBefore = Number.POSITIVE_INFINITY;
+
+  /**
+   * A transaction of these inputs and this change: its parts, its size and its minimum fee. Short
+   * of change it may lack an output a redeemer looks up, which only the transaction settled on may
+   * not
+   */
+  const measured = (
+    inputs: readonly Utxo[],
+    placed: PlacedChange,
+    fee: bigint,
+    collateral: BalancedCollateral | undefined,
+  ) => {
+    let index = 0;
+    const all: TxPart[] = [
+      ...core.map((part) =>
+        part.kind === "output" ? (placed.replaced.get(index++) ?? part) : part,
+      ),
+      ...inputs.map(spendPart),
+      ...placed.created,
+      ...(collateral ? collateralParts(collateral) : []),
+    ];
+    const sized = assembleToMeasure(all, {
+      fee,
+      costModels: ctx.costModels,
+      ...placeholderWitnesses(pricedSigners(all), ctx.extraKeyWitnesses),
+    });
+    const size = ctx.serialize(sized.prototype).length / 2;
+    const minFee = () =>
+      feeForSize(
+        size,
+        refScriptSize(sized, ctx.known, ctx.scriptSizes),
+        totalExUnits(sized),
+        params,
+      );
+    return { all, size, minFee };
+  };
+
+  /** What is left over the outputs of the parts, deposits and the fee with these inputs */
+  const leftWith = (inputs: readonly Utxo[], fee: bigint) =>
+    subtractValues(
+      addValues(flow.consumed, ...inputs.map((u) => valueOf(u.value))),
+      addValues(flow.produced, coinValue(fee)),
+    );
+
+  /**
+   * The change of a transaction with these inputs, or what it is short of and why. With `need`
+   * what selection is asked for
+   */
+  const settledChange = (
+    rest: Value,
+    round: ChangeRound,
+  ):
+    | { placed: PlacedChange }
+    | { need: Value; reason: SelectionContext["reason"] } => {
+    const need = shortfallOf(rest);
+    const short = !isEmpty(need);
+    // A transaction spends at least one input, even when refunds and withdrawals pay for it
+    if (spent.size + round.selected.length === 0 && need.coin === 0n)
+      need.coin = 1n;
+    if (!isEmpty(need)) return { need, reason: short ? "payment" : "input" };
+    const placed = changes.place(rest, round);
+    return "missing" in placed
+      ? { need: coinValue(placed.missing), reason: "change" }
+      : { placed };
+  };
+
+  /** The position of the first wish to leave out for this many bytes, from the last wish on */
+  const fewerWishes = (
+    optional: PlacedChange["optional"],
+    excess: number,
+  ): number => {
+    let kept = optional.length;
+    let over = excess;
+    do over -= optional[--kept]!.size;
+    while (kept > 0 && over > 0);
+    return optional[kept]!.position;
+  };
+
+  /**
+   * The bytes a transaction with wishes has to lose: those over the size allowed, or those a given
+   * fee does not pay for; none when it is fine, or while its scripts have only placeholder units
+   */
+  const excessOf = (size: number, minFee: () => bigint): number => {
+    if (size > maxTxSize) return size - maxTxSize;
+    if (ctx.fee === undefined || ctx.provisional) return 0;
+    const unpaid = minFee() - ctx.fee;
+    return unpaid <= 0n
+      ? 0
+      : Math.ceil(Number(unpaid) / Math.max(params.minFeeA, 1));
+  };
 
   /** What the parts bring in and every selectable UTxO holds, selected or not */
   const everything = () =>
@@ -785,44 +1126,46 @@ export const balance = (
       ctx.fee !== undefined &&
       tokens.size === 0 &&
       funds.coin < flow.produced.coin + ctx.fee;
-    let change: TransactionOutputPrototype[] = [];
+    let change: PlacedChange = NO_CHANGE;
     let changeMinimum: bigint | undefined;
     if (!withoutChange) {
       try {
-        const least = leastChange(tokens, changeTo, params);
-        change = least.outputs;
-        changeMinimum = least.needed;
+        const least = changes.least(tokens, fee);
+        change = least.placed;
+        // An output of the parts that takes the change may need nothing more than it states
+        if (least.needed > 0n) changeMinimum = least.needed;
       } catch {
         return { feeEstimate: fee };
       }
     }
-    const withMinimum = <T extends object>(estimated: T) =>
-      changeMinimum === undefined ? estimated : { ...estimated, changeMinimum };
+    const withMinimum = (estimated: { feeEstimate: bigint }) => {
+      // Divided by the caller, the change may need more: what its own outputs take. Asked of a
+      // change that holds the least undivided, as one short of the payment has none to divide
+      if (!withoutChange && ctx.changeSelection && ctx.sendAllTo === undefined)
+        try {
+          const rest = leftWith(pool, estimated.feeEstimate);
+          const least = changeMinimum ?? 1n;
+          if (rest.coin < least) rest.coin = least;
+          const settled = settledChange(rest, {
+            round: 0,
+            fee: estimated.feeEstimate,
+            selected: pool,
+          });
+          if ("need" in settled && settled.reason === "change")
+            changeMinimum = rest.coin + settled.need.coin;
+        } catch {
+          // The minimum of the change undivided
+        }
+      return changeMinimum === undefined
+        ? estimated
+        : { ...estimated, changeMinimum };
+    };
     if (ctx.fee !== undefined) return withMinimum({ feeEstimate: ctx.fee });
     try {
       // Priced again while the fee the body carries is below its own minimum, as the rounds do
       let estimated = 0n;
       for (let round = 0; round < MAX_ROUNDS; round++) {
-        const collateral = needsCollateral
-          ? putUpCollateral(estimated, true)
-          : undefined;
-        const all: TxPart[] = [
-          ...core,
-          ...pool.map(spendPart),
-          ...change.map(outputPart),
-          ...(collateral ? collateralParts(collateral) : []),
-        ];
-        const sized = assembleTxPrototype(all, {
-          fee: estimated,
-          costModels: ctx.costModels,
-          ...placeholderWitnesses(pricedSigners(all), ctx.extraKeyWitnesses),
-        });
-        const required = feeForSize(
-          ctx.serialize(sized.prototype).length / 2,
-          refScriptSize(sized, ctx.known, ctx.scriptSizes),
-          totalExUnits(sized),
-          params,
-        );
+        const required = priced(pool, change, estimated, true).minFee();
         if (required <= estimated)
           return withMinimum({ feeEstimate: estimated });
         estimated = required;
@@ -870,7 +1213,7 @@ export const balance = (
     const missing = required - available > 0n ? required - available : 1n;
     // Judged on the UTxOs left after the transactions of `after`
     const reason: InsufficientFundsDetails["reason"] =
-      counts.given === counts.spentByAfter
+      counts.given === counts.spentByAfter && !changes.elsewhere
         ? "noUtxos"
         : unit === "lovelace" &&
             available >= produced + estimated.feeEstimate! &&
@@ -891,7 +1234,16 @@ export const balance = (
         ? `${missing} lovelace are missing: the transaction takes ${required}, ${included}, and ${available} are available`
         : `${missing} of ${unit} are missing: the transaction takes ${required}, and ${available} are available`;
     const notes = [
-      ...(unanswered ? ["coinSelection selected nothing for it"] : []),
+      ...(unanswered
+        ? [
+            "coinSelection selected nothing for it; it is called with one object, { need, candidates, ... }",
+          ]
+        : []),
+      ...(changes.elsewhere
+        ? [
+            `the output with change: true is at ${changes.elsewhere.output.address}, not at the payer's change address, so no UTxO of the payer is selected${without.size > 0 ? ' and no withdrawal with when: "needed" is made' : ""}: name the inputs that pay in the parts`,
+          ]
+        : []),
       ...(reason === "noUtxos"
         ? [
             counts.spentByAfter > 0
@@ -925,41 +1277,31 @@ export const balance = (
   let frozenParams: Readonly<Protocol> | undefined;
   const selectionParams = () => (frozenParams ??= Object.freeze({ ...params }));
 
-  /**
-   * Selects inputs for a shortfall with the caller's function: what it returns must be among
-   * the candidates, and something must be returned. Not called with no candidate left.
-   */
-  const selectWith = (
-    coinSelection: SelectInputs,
-    shortfall: Value,
-    round: number,
-  ) => {
-    const candidates = pool.filter((u) => !selectedKeys.has(utxoKey(u)));
-    if (candidates.length === 0) insufficient(firstUnit(shortfall));
-    const answer: unknown = coinSelection(toAssets(shortfall), candidates, {
-      round,
-      selected: [...selected],
-      fee,
-      params: selectionParams(),
-    });
-    /** An answer that is not a list of out refs: the function is not a `SelectInputs` */
-    const notAList = (value: unknown) =>
-      new TxBuildError(
+  /** The candidates a list of out refs from the caller names, each once, in its order */
+  const candidatesOf = (
+    refs: unknown,
+    byKey: ReadonlyMap<string, Utxo>,
+    what: string,
+    option: "coinSelection" | "collateralSelection" = "coinSelection",
+  ): Utxo[] => {
+    /** Not a list of out refs: the function is not one of the option */
+    const notAList = (value: unknown) => {
+      const orNull = option === "coinSelection" ? "" : ", or null";
+      return new TxBuildError(
         "INVALID_OPTION",
-        "invalid coinSelection: it must return a list of the out refs of its candidates",
+        `invalid ${option}: ${what} must be a list of the out refs of its candidates${orNull}${isPromise(value) ? "; it is a promise, and the function must be synchronous" : ""}`,
         {
           details: {
-            option: "coinSelection",
+            option,
             value,
-            allowed:
-              "a function returning a list of the out refs of its candidates, { txHash, outputIndex } each",
+            allowed: `a function returning a list of the out refs of its candidates, { txHash, outputIndex } each${orNull}`,
           },
         },
       );
-    if (!Array.isArray(answer)) throw notAList(answer);
-    const byKey = new Map(candidates.map((u) => [utxoKey(u), u]));
+    };
+    if (!Array.isArray(refs)) throw notAList(refs);
     const picked = new Map<string, Utxo>();
-    for (const entry of answer as unknown[]) {
+    for (const entry of refs as unknown[]) {
       const given = entry as {
         txHash?: unknown;
         outputIndex?: unknown;
@@ -979,22 +1321,160 @@ export const balance = (
       if (!candidate)
         throw new TxBuildError(
           "INVALID_SELECTION",
-          `coinSelection returned ${ref.txHash}#${ref.outputIndex}, which is not among its candidates`,
-          { details: { utxo: ref } },
+          `${what} names ${ref.txHash}#${ref.outputIndex}, which is not among the candidates of ${option}`,
+          { details: { reason: "notACandidate", utxo: ref } },
         );
       picked.set(key, candidate);
     }
-    if (picked.size === 0) insufficient(firstUnit(shortfall), shortfall);
-    for (const utxo of picked.values()) select(utxo);
+    return Array.from(picked.values());
+  };
+
+  /**
+   * The transaction with these inputs selected, as the rounds would settle it from the fee of
+   * this one, whether or not it has what it needs
+   */
+  const priceOf = (inputs: readonly Utxo[], round: number): SelectionPrice => {
+    let at = fee;
+    let before = wishesBefore;
+    let beforeWishes: bigint | undefined;
+    /**
+     * Goes back to before the first wish, as the rounds do for what is lacking or fails after it
+     */
+    const dropWishes = (): boolean => {
+      if (beforeWishes === undefined) return false;
+      at = beforeWishes;
+      beforeWishes = undefined;
+      before = 0;
+      return true;
+    };
+    for (let tries = 0; tries < MAX_ROUNDS;) {
+      const rest = leftWith(inputs, at);
+      const over = {
+        coin: rest.coin > 0n ? rest.coin : 0n,
+        assets: new Map(Array.from(rest.assets).filter(([, n]) => n > 0n)),
+      };
+      let placed: PlacedChange;
+      let need: Value | undefined;
+      let fits = true;
+      try {
+        const settled = settledChange(rest, {
+          round,
+          fee: at,
+          selected: inputs,
+          mayMake: (position) => position < before,
+        });
+        if ("placed" in settled) placed = settled.placed;
+        else {
+          need = settled.need;
+          placed = changes.least(over.assets, at).placed;
+        }
+      } catch (error) {
+        if (dropWishes()) continue;
+        if (!TxBuildError.is(error, "VALUE_TOO_LARGE")) throw error;
+        // No output can hold the change of these inputs: the size is that without its tokens
+        fits = false;
+        placed = changes.least(new Map(), at).placed;
+      }
+      if (need && dropWishes()) continue;
+      if (placed.optional.length > 0) beforeWishes ??= at;
+      const { all, size, minFee, collateral } = priced(
+        inputs,
+        placed,
+        at,
+        true,
+      );
+      const excess = placed.optional.length > 0 ? excessOf(size, minFee) : 0;
+      if (excess > 0) {
+        before = fewerWishes(placed.optional, excess);
+        continue;
+      }
+      const required = ctx.fee ?? minFee();
+      if (required > at) {
+        at = required;
+        tries++;
+        continue;
+      }
+      const again =
+        required < at && need === undefined && fits && !ctx.provisional
+          ? lowered(
+              {
+                all,
+                size,
+                fee: at,
+                change: placed,
+                minFee: required,
+                collateral,
+              },
+              inputs,
+              rest,
+              round,
+              true,
+            )
+          : undefined;
+      return {
+        enough: need === undefined,
+        fits: fits && size <= maxTxSize,
+        need: toAssets(need ?? emptyValue()),
+        change: toAssets(
+          again ? { ...over, coin: over.coin + at - again.fee } : over,
+        ),
+        fee: again?.fee ?? at,
+        size: again?.size ?? size,
+      };
+    }
+    throw notConverged();
+  };
+
+  /**
+   * Selects inputs for a shortfall with the caller's function: what it returns must be among
+   * the candidates, and something must be returned. Not called with no candidate left.
+   */
+  const selectWith = (
+    coinSelection: SelectInputs,
+    shortfall: Value,
+    reason: SelectionContext["reason"],
+    round: number,
+  ) => {
+    const candidates = pool
+      .filter((u) => !selectedKeys.has(utxoKey(u)))
+      .sort(byOutRef);
+    if (candidates.length === 0) insufficient(firstUnit(shortfall));
+    const byKey = new Map(candidates.map((u) => [utxoKey(u), u]));
+    const before = [...selected];
+    const answer: unknown = coinSelection({
+      need: toAssets(shortfall),
+      reason,
+      candidates,
+      last: candidates.filter((u) => forPayment.last.has(utxoKey(u))),
+      selected: [...before],
+      inputs: partInputs.map(({ utxo }) => utxo),
+      outputs: partOutputs,
+      price: (added = []) =>
+        priceOf(
+          [...before, ...candidatesOf(added, byKey, "the argument of price")],
+          round,
+        ),
+      round,
+      fee,
+      feeIsEstimate,
+      params: selectionParams(),
+    });
+    const picked = candidatesOf(answer, byKey, "its answer");
+    if (picked.length === 0) insufficient(firstUnit(shortfall), shortfall);
+    for (const utxo of picked) select(utxo);
   };
 
   /**
    * Selects inputs covering a shortfall: with the caller's function when there is one, else
-   * each token from its largest holders, then lovelace
+   * each token from its largest holders, then lovelace; UTxOs to take last after the others
    */
-  const selectFor = (shortfall: Value, round: number) => {
+  const selectFor = (
+    shortfall: Value,
+    reason: SelectionContext["reason"],
+    round: number,
+  ) => {
     if (ctx.coinSelection)
-      return selectWith(ctx.coinSelection, shortfall, round);
+      return selectWith(ctx.coinSelection, shortfall, reason, round);
     // What this call has selected so far, which may already hold the next token
     let added = emptyValue();
     const take = (utxo: Utxo) => {
@@ -1008,6 +1488,8 @@ export const balance = (
       const holders = pool
         .filter((u) => !selectedKeys.has(utxoKey(u)) && quantity(u) > 0n)
         .sort((a, b) => {
+          const byTurn = Number(isLate(a)) - Number(isLate(b));
+          if (byTurn !== 0) return byTurn;
           const diff = quantity(b) - quantity(a);
           return diff !== 0n ? (diff > 0n ? 1 : -1) : 0;
         });
@@ -1022,7 +1504,9 @@ export const balance = (
     if (missing <= 0n) return;
     // Lovelace from plain UTxOs first: tokens and reference scripts cost more to carry along
     const rank = (u: Utxo) =>
-      (u.script ? 2 : 0) + (Object.keys(u.value).length > 1 ? 1 : 0);
+      (isLate(u) ? 4 : 0) +
+      (u.script ? 2 : 0) +
+      (Object.keys(u.value).length > 1 ? 1 : 0);
     const candidates = pool
       .filter((u) => !selectedKeys.has(utxoKey(u)))
       .sort((a, b) => {
@@ -1040,51 +1524,217 @@ export const balance = (
   };
 
   const needsCollateral = runsPlutus || givenCollateral.length > 0;
+  const notCollateral = keptOut(forCollateral, last.collateral);
   // Without a return UTxOs holding tokens are left out, and counted for the error's advice
   const collateralSource =
-    ctx.collateralPool ??
+    ctx.collateralPool?.filter((u) => !notCollateral.has(utxoKey(u))) ??
     ctx.utxos.filter(
       (u) =>
-        isKeyLocked(u) && !read.has(utxoKey(u)) && !refused.has(utxoKey(u)),
+        isKeyLocked(u) &&
+        !read.has(utxoKey(u)) &&
+        !notCollateral.has(utxoKey(u)),
     );
   const collateralPool = collateralSource.filter(
     (u) => withReturn || lovelaceOnly(u),
   );
+  const given = givenCollateral.map((p) => p.utxo!);
+  const terms = (fee: bigint): CollateralTerms => ({
+    minimum: (fee * BigInt(params.collateralPercent) + 99n) / 100n,
+    ...(givenReturn?.totalCollateral !== undefined && {
+      stated: BigInt(givenReturn.totalCollateral),
+    }),
+    ...(withReturn && {
+      returnTo: givenReturn?.address ?? ctx.changeAddress,
+    }),
+    coinsPerUtxoSize: params.coinsPerUtxoSize,
+  });
   /**
-   * The collateral for a fee. Leniently, collateral that falls short is put up as given rather
-   * than rejected: placeholder units overstate the fee it is worked out from
+   * `collateralSelection`, once the scripts are evaluated: until then the need is overstated many
+   * times over. Given inputs used as they are, or as many as a transaction takes, leave it nothing
+   * to choose
+   */
+  const selectCollateral =
+    needsCollateral &&
+    !ctx.provisional &&
+    given.length < maxCollateral &&
+    (given.length === 0 || ctx.topUpCollateral !== false)
+      ? ctx.collateralSelection
+      : undefined;
+  const collateralByKey = new Map(
+    [...collateralPool].sort(byOutRef).map((u) => [utxoKey(u), u]),
+  );
+  /**
+   * What `collateralSelection` puts up for the lovelace missing, of the candidates but those
+   * `without` names, when the transaction has these inputs selected; `null` when it leaves the
+   * choice to the built-in rule
+   */
+  const askCollateral = (
+    missing: bigint,
+    without: ReadonlySet<string>,
+    inputs: readonly Utxo[],
+  ): Utxo[] | null => {
+    const byKey = new Map(
+      Array.from(collateralByKey).filter(([key]) => !without.has(key)),
+    );
+    const answer: unknown = selectCollateral!({
+      need: { lovelace: missing },
+      candidates: Array.from(byKey.values()),
+      inputs: [...partInputs.map(({ utxo }) => utxo), ...inputs].map(
+        (utxo) => collateralByKey.get(utxoKey(utxo)) ?? utxo,
+      ),
+    });
+    return answer === null
+      ? null
+      : candidatesOf(answer, byKey, "its answer", "collateralSelection");
+  };
+  /**
+   * The collateral `collateralSelection` puts up for a fee, some candidates left out, asked again
+   * while it is short; undefined when the choice is the built-in rule's
+   */
+  const selectedCollateral = (
+    fee: bigint,
+    inputs: readonly Utxo[],
+    without: ReadonlySet<string> = NO_KEYS,
+  ): BalancedCollateral | undefined => {
+    if (!selectCollateral) return undefined;
+    const asked = terms(fee);
+    // A stated total below the minimum: no choice makes up for it, and the built-in rule refuses it
+    if (requiredBy(asked) < asked.minimum) return undefined;
+    const put = [...given];
+    for (;;) {
+      const covered = covering(put, asked);
+      if (covered && put.length > 0) return covered;
+      const missing = covered ? 1n : lacking(put, asked);
+      const picked = askCollateral(
+        missing,
+        new Set([...put.map(utxoKey), ...without]),
+        inputs,
+      );
+      if (picked === null) return undefined;
+      if (picked.length === 0) {
+        const available = lovelaceIn(put);
+        const nothing = new TxBuildError(
+          "INSUFFICIENT_COLLATERAL",
+          `${missing} lovelace of collateral are missing, and collateralSelection put up nothing for them; null leaves the choice to the builder`,
+          { details: { required: available + missing, available } },
+        );
+        poolShortfalls.add(nothing);
+        wouldPutUp.set(nothing, (tried) => {
+          try {
+            const alone = selectedCollateral(fee, [], tried);
+            return alone?.inputs.slice(given.length).map(utxoKey) ?? [];
+          } catch (error) {
+            // Asked about a transaction not made: more than one takes is no answer either
+            if (isNoCollateral(error)) return [];
+            throw error;
+          }
+        });
+        throw nothing;
+      }
+      put.push(...picked);
+      const count = put.length - given.length;
+      const max = maxCollateral - given.length;
+      if (count > max)
+        throw new TxBuildError(
+          "INVALID_SELECTION",
+          `collateralSelection put up ${count} UTxOs, and a transaction takes at most ${max}${given.length > 0 ? ` beside the ${given.length} given as parts` : ""}`,
+          { details: { reason: "tooManyCollateral", count, max } },
+        );
+    }
+  };
+  /** Whose signature each UTxO collateral is chosen from takes */
+  const signerOfCollateral = new Map(
+    needsCollateral ? collateralPool.map((u) => [u, signerOf(u)]) : [],
+  );
+  const collateralSigners = new Set(signerOfCollateral.values());
+  /** Of those, the ones that sign a transaction with these inputs selected whatever is put up */
+  const signingAnyway = (inputs: readonly Utxo[]): ReadonlySet<string> => {
+    // One signer signs for each of them
+    if (collateralSigners.size < 2) return NO_KEYS;
+    const { keyHashes, byronAddresses } = pricedSigners([
+      ...core,
+      ...givenCollateral,
+      ...inputs.map(spendPart),
+    ]);
+    return new Set(
+      Array.from(collateralSigners).filter(
+        (signer) => keyHashes.has(signer) || byronAddresses.has(signer),
+      ),
+    );
+  };
+  /**
+   * What the built-in rule put up, by the fee and by who signs anyway: `price` asks many times
+   * about the same few
+   */
+  const builtIn = new Map<string, BalancedCollateral>();
+  const builtInCollateral = (
+    fee: bigint,
+    inputs: readonly Utxo[],
+  ): BalancedCollateral => {
+    const signing = signingAnyway(inputs);
+    const key = [fee, ...signing].join();
+    let collateral = builtIn.get(key);
+    if (!collateral) {
+      collateral = collateralFor(terms(fee), {
+        params,
+        given,
+        givenParts: givenCollateral,
+        ...(givenReturn && { returnPart: givenReturn }),
+        pool: collateralPool,
+        signs: (utxo) => signing.has(signerOfCollateral.get(utxo)!),
+        topUp: ctx.topUpCollateral !== false,
+        assetsLeftOut: collateralSource.length - collateralPool.length,
+      });
+      builtIn.set(key, collateral);
+    }
+    return collateral;
+  };
+  /** The collateral inputs of the parts, put up as they are */
+  const givenAlone = (): BalancedCollateral => ({
+    inputs: given,
+    total: lovelaceIn(given),
+  });
+  /**
+   * The collateral for a fee and these inputs selected. Leniently, what is given is put up alone
+   * where the rest falls short or is too many: placeholder units overstate the fee it is for
    */
   const putUpCollateral = (
     fee: bigint,
-    lenient = ctx.provisional || ctx.lenientCollateral,
+    inputs: readonly Utxo[],
+    lenient: boolean,
   ): BalancedCollateral => {
-    const strict = () =>
-      collateralFor(fee, {
-        params,
-        given: givenCollateral.map((p) => p.utxo!),
-        givenParts: givenCollateral,
-        ...(givenReturn && { returnPart: givenReturn }),
-        givenTotal:
-          givenReturn?.totalCollateral === undefined
-            ? undefined
-            : BigInt(givenReturn.totalCollateral),
-        address: givenReturn?.address ?? ctx.changeAddress,
-        pool: collateralPool,
-        topUp: ctx.topUpCollateral !== false,
-        withReturn,
-        assetsLeftOut: collateralSource.length - collateralPool.length,
-      });
-    if (!lenient) return strict();
+    if (ctx.withoutCollateral === true) return givenAlone();
     try {
-      return strict();
+      return selectedCollateral(fee, inputs) ?? builtInCollateral(fee, inputs);
     } catch (error) {
-      if (!(error instanceof TxBuildError)) throw error;
-      const inputs = givenCollateral.map((p) => p.utxo!);
-      return {
-        inputs,
-        total: addValues(...inputs.map((u) => valueOf(u.value))).coin,
-      };
+      if (!lenient || !isNoCollateral(error)) throw error;
+      return givenAlone();
     }
+  };
+  /**
+   * A transaction of these inputs and this change at a fee, with its collateral. The rounds start
+   * from no fee, which says nothing of the collateral it calls for: `collateralSelection` is asked
+   * of it only when the transaction takes none. One that is only asked about is priced with what
+   * collateral there is
+   */
+  const priced = (
+    inputs: readonly Utxo[],
+    placed: PlacedChange,
+    fee: bigint,
+    asked = false,
+  ) => {
+    const withCollateral = (collateral: BalancedCollateral | undefined) => ({
+      ...measured(inputs, placed, fee, collateral),
+      collateral,
+    });
+    if (!needsCollateral) return withCollateral(undefined);
+    if (selectCollateral && fee === 0n && ctx.fee === undefined) {
+      const alone = withCollateral(givenAlone());
+      if (alone.minFee() > 0n) return alone;
+    }
+    return withCollateral(
+      putUpCollateral(fee, inputs, asked || ctx.provisional === true),
+    );
   };
 
   /** The labels of the collateral parts, by out ref */
@@ -1140,52 +1790,56 @@ export const balance = (
       assets: valueOf(one.value).assets,
     });
     const tokens = new Map(Array.from(left.assets).filter(([, n]) => n > 0n));
-    let change: TransactionOutputPrototype[];
+    let change: PlacedChange;
     try {
-      change = leastChange(tokens, changeTo, params).outputs;
+      change = changes.least(tokens, fee).placed;
     } catch {
       // Tokens the parts leave over that fit no output
       return "parts";
     }
-    const trial: TxPart[] = [
-      ...core,
-      spendPart(one),
-      ...change.map(outputPart),
-      ...(collateral ? collateralParts(collateral) : []),
-    ];
-    const sized = assembleTxPrototype(trial, {
-      fee,
-      costModels: ctx.costModels,
-      ...placeholderWitnesses(pricedSigners(trial), ctx.extraKeyWitnesses),
-    });
-    return ctx.serialize(sized.prototype).length / 2 > params.maxTxSize
-      ? "parts"
-      : "selection";
+    try {
+      const { size } = measured([one], change, fee, collateral);
+      return size > maxTxSize ? "parts" : "selection";
+    } catch {
+      // A redeemer function that fails with these inputs alone says nothing of the parts' size
+      return "selection";
+    }
   };
 
   /**
    * A settled round priced again at its minimum fee, with the same inputs, the same number of
    * change outputs and the same collateral inputs; undefined when it does not settle there. The
    * collateral is put up anew at the lower fee when that keeps its inputs and its return, else
-   * kept as it was, which still covers the lower fee. Its pricing is traced as a round, kept or
-   * not, as the rounds that raise the fee are.
+   * kept as it was, which still covers the lower fee. A wish the settled round left out stays
+   * out, though the lower fee may leave the lovelace for it. Its pricing is traced as a round,
+   * kept or not, as the rounds that raise the fee are; not when a selector only asks for it.
    */
   const lowered = (
     settled: Settled,
+    inputs: readonly Utxo[],
     rest: Value,
     round: number,
+    asked = false,
   ): Settled | undefined => {
     const lower = settled.minFee;
-    const change = makeChange(
+    const made = new Set(settled.change.optional.map((w) => w.position));
+    const change = changes.place(
       addValues(rest, coinValue(settled.fee - lower)),
-      changeTo,
-      params,
+      {
+        round: round + 1,
+        fee: lower,
+        selected: inputs,
+        mayMake: (position) => made.has(position),
+      },
     );
-    if (!Array.isArray(change) || change.length !== settled.change.length)
+    if (
+      "missing" in change ||
+      change.created.length !== settled.change.created.length
+    )
       return undefined;
     let collateral = settled.collateral;
     if (collateral) {
-      const again = putUpCollateral(lower);
+      const again = putUpCollateral(lower, inputs, true);
       if (
         again.inputs.length === collateral.inputs.length &&
         again.inputs.every((u, i) => u === collateral!.inputs[i]) &&
@@ -1193,37 +1847,22 @@ export const balance = (
       )
         collateral = again;
     }
-    const changeParts = change.map(outputPart);
-    const all: TxPart[] = [
-      ...core,
-      ...selected.map(spendPart),
-      ...changeParts,
-      ...(collateral ? collateralParts(collateral) : []),
-    ];
-    const sized = assembleTxPrototype(all, {
-      fee: lower,
-      costModels: ctx.costModels,
-      ...placeholderWitnesses(pricedSigners(all), ctx.extraKeyWitnesses),
-    });
-    const size = ctx.serialize(sized.prototype).length / 2;
-    ctx.onRound?.({
-      round: round + 1,
-      fee: lower,
-      size,
-      selected: selected.length,
-    });
-    if (size > params.maxTxSize) return undefined;
-    const required = feeForSize(
-      size,
-      refScriptSize(sized, ctx.known, ctx.scriptSizes),
-      totalExUnits(sized),
-      params,
-    );
+    const { all, size, minFee } = measured(inputs, change, lower, collateral);
+    if (!asked)
+      ctx.onRound?.({
+        round: round + 1,
+        fee: lower,
+        size,
+        selected: inputs.length,
+      });
+    if (size > maxTxSize) return undefined;
+    const required = minFee();
     if (required > lower) return undefined;
     return {
       all,
+      size,
       fee: lower,
-      change: changeParts,
+      change,
       minFee: required,
       collateral,
     };
@@ -1232,45 +1871,53 @@ export const balance = (
   // A sweep spends every selectable UTxO from the start, leaving selection nothing to choose
   if (ctx.sendAllTo !== undefined) for (const utxo of pool) select(utxo);
 
-  for (let round = 0; round < MAX_ROUNDS; round++) {
-    const available = held();
-    const rest = subtractValues(
-      available,
-      addValues(flow.produced, coinValue(fee)),
-    );
-    const shortfall = shortfallOf(rest);
-    // A transaction spends at least one input, even when refunds and withdrawals pay for it
-    if (spent.size + selected.length === 0 && shortfall.coin === 0n)
-      shortfall.coin = 1n;
-    if (!isEmpty(shortfall)) {
-      selectFor(shortfall, round);
-      continue;
-    }
-    const change = makeChange(rest, changeTo, params);
-    if (!Array.isArray(change)) {
-      selectFor(coinValue(change.missing), round);
-      continue;
-    }
+  /** The rounds that raised the fee */
+  let raised = 0;
+  /** Where the rounds stood before the first wish, whose bytes are in every fee after it */
+  let beforeWishes: { fee: bigint; raised: number } | undefined;
+  /** Whether wishes may be made: not once they were dropped, until an input is selected */
+  let mayWish = true;
+  /** Goes back to before the first wish, to do without any; false when none was made */
+  const dropWishes = (): boolean => {
+    if (!beforeWishes) return false;
+    ({ fee, raised } = beforeWishes);
+    beforeWishes = undefined;
+    mayWish = false;
+    return true;
+  };
 
-    const collateral = needsCollateral ? putUpCollateral(fee) : undefined;
-    const changeParts = change.map(outputPart);
-    const all: TxPart[] = [
-      ...core,
-      ...selected.map(spendPart),
-      ...changeParts,
-      ...(collateral ? collateralParts(collateral) : []),
-    ];
-
-    const sized = assembleTxPrototype(all, {
+  /**
+   * One round: the transaction when it settles, undefined when there is another round to come. Only
+   * the rounds that raise the fee are counted: one that selects takes an input at least, one that
+   * leaves out wishes a wish, and between two selections the wishes are dropped once
+   */
+  const settle = (round: number): Balanced | undefined => {
+    if (raised === MAX_ROUNDS) throw notConverged();
+    const rest = leftWith(selected, fee);
+    const settling = settledChange(rest, {
+      round,
       fee,
-      costModels: ctx.costModels,
-      ...placeholderWitnesses(pricedSigners(all), ctx.extraKeyWitnesses),
+      selected,
+      mayMake: (position) => mayWish && position < wishesBefore,
     });
-    const size = ctx.serialize(sized.prototype).length / 2;
+    if ("need" in settling) {
+      // What is lacking may be the fee of the wishes, and no input is ever selected for one
+      if (!dropWishes()) {
+        selectFor(settling.need, settling.reason, round);
+        mayWish = true;
+      }
+      return undefined;
+    }
+    const change = settling.placed;
+    if (change.optional.length > 0) beforeWishes ??= { fee, raised };
+    const { all, size, minFee, collateral } = priced(selected, change, fee);
     ctx.onRound?.({ round, fee, size, selected: selected.length });
-    if (size > params.maxTxSize) {
-      // The bound as a number, in whichever form the parameters give it
-      const maxTxSize = maxTxBytesOf(params, MAX_TX_BYTES);
+    const excess = change.optional.length > 0 ? excessOf(size, minFee) : 0;
+    if (excess > 0) {
+      wishesBefore = fewerWishes(change.optional, excess);
+      return undefined;
+    }
+    if (size > maxTxSize) {
       const tooLarge = new TxBuildError(
         "TX_TOO_LARGE",
         `the transaction takes ${size} bytes, more than the ${maxTxSize} allowed`,
@@ -1292,12 +1939,7 @@ export const balance = (
         });
       throw tooLarge;
     }
-    const required = feeForSize(
-      size,
-      refScriptSize(sized, ctx.known, ctx.scriptSizes),
-      totalExUnits(sized),
-      params,
-    );
+    const required = minFee();
     // A given fee is never raised. A provisional round's units overstate the minimum, so the
     // fee is judged only once they are real
     if (ctx.fee !== undefined && !ctx.provisional && required > ctx.fee)
@@ -1309,8 +1951,9 @@ export const balance = (
     if (ctx.fee !== undefined || required <= fee) {
       const settled: Settled = {
         all,
+        size,
         fee,
-        change: changeParts,
+        change,
         minFee: required,
         collateral,
       };
@@ -1319,7 +1962,7 @@ export const balance = (
       // that minimum. A provisional round's fee is an upper bound, and a given fee stays
       const final =
         ctx.fee === undefined && !ctx.provisional && required < fee
-          ? (lowered(settled, rest, round) ?? settled)
+          ? (lowered(settled, selected, rest, round) ?? settled)
           : settled;
       return {
         assembled: assembleTxPrototype(final.all, {
@@ -1329,19 +1972,32 @@ export const balance = (
         parts: final.all,
         fee: final.fee,
         selected,
-        // What is sent to another address is not the payer's change
-        change: changeTo === ctx.changeAddress ? final.change : [],
+        // What goes to another address is not the payer's change
+        change: final.change.own,
         minFee: final.minFee,
         ...(final.collateral && { collateral: final.collateral }),
       };
     }
     fee = required;
-  }
-  throw new TxBuildError(
+    raised++;
+    return undefined;
+  };
+
+  for (let round = 0; ; round++)
+    try {
+      const balanced = settle(round);
+      if (balanced) return balanced;
+    } catch (error) {
+      // What fails once a wish was made is tried without any
+      if (!dropWishes()) throw error;
+    }
+};
+
+const notConverged = () =>
+  new TxBuildError(
     "FEE_NOT_CONVERGED",
     `the fee did not settle within ${MAX_ROUNDS} rounds`,
   );
-};
 
 /**
  * Total size of the reference scripts the transaction's inputs and reference inputs hold: those
@@ -1431,6 +2087,63 @@ export const totalExUnits = (assembled: AssembledTx) =>
     { mem: 0n, steps: 0n },
   );
 
+const lovelaceIn = (inputs: readonly Utxo[]) =>
+  inputs.reduce((total, u) => total + u.value.lovelace, 0n);
+
+/** What the collateral of a transaction must be */
+type CollateralTerms = {
+  /** The share of the fee the ledger asks for */
+  readonly minimum: bigint;
+  /** The total a collateral return part states: nothing beyond it is forfeited */
+  readonly stated?: bigint;
+  /** Where the rest goes back; without it all of the lovelace of the inputs is at stake */
+  readonly returnTo?: string;
+  readonly coinsPerUtxoSize: number;
+};
+
+const requiredBy = ({ stated, minimum }: CollateralTerms) => stated ?? minimum;
+
+/** The output that returns what collateral inputs hold over the requirement */
+const returnOf = (
+  inputs: readonly Utxo[],
+  terms: CollateralTerms,
+): TransactionOutputPrototype => ({
+  address: terms.returnTo!,
+  amount: toValuePrototype(
+    subtractValues(
+      addValues(...inputs.map((u) => valueOf(u.value))),
+      coinValue(requiredBy(terms)),
+    ),
+  ),
+});
+
+/** The collateral these inputs make by the terms; undefined when they do not cover it */
+const covering = (
+  inputs: Utxo[],
+  terms: CollateralTerms,
+): BalancedCollateral | undefined => {
+  const required = requiredBy(terms);
+  const held = addValues(...inputs.map((u) => valueOf(u.value)));
+  if (held.coin < required) return undefined;
+  // Without a return the inputs are forfeited whole, and may hold nothing but lovelace
+  if (terms.returnTo === undefined)
+    return held.assets.size > 0 ? undefined : { inputs, total: held.coin };
+  if (held.assets.size === 0 && held.coin === required)
+    return { inputs, total: required };
+  const output = returnOf(inputs, terms);
+  if (coversMinCoin(output, terms.coinsPerUtxoSize))
+    return { inputs, total: required, return: output };
+  if (held.assets.size > 0 || terms.stated !== undefined) return undefined;
+  return { inputs, total: held.coin };
+};
+
+/** The lovelace that inputs which do not cover lack, that of the return they must have included */
+const lacking = (inputs: readonly Utxo[], terms: CollateralTerms): bigint => {
+  const rest = lovelaceIn(inputs) - requiredBy(terms);
+  if (rest < 0n) return -rest;
+  return outputMinCoin(returnOf(inputs, terms), terms.coinsPerUtxoSize) - rest;
+};
+
 /**
  * Collateral covering `collateralPercent` of the fee, with what is left returned.
  *
@@ -1443,38 +2156,37 @@ export const totalExUnits = (assembled: AssembledTx) =>
  *
  * Given collateral inputs that cover the requirement are used as they are. Otherwise inputs are
  * chosen from the pool: the smallest lovelace-only UTxO that covers the requirement and leaves a
- * return worth making, else the smallest that covers it, else the largest ones, up to
- * `maxCollateralInputs`, else the smallest UTxO holding tokens or a reference script alone. Given
- * inputs that do not cover it are topped up so, after them and with them counted, unless `topUp`
- * is false: then they are rejected.
+ * return worth making, else the smallest that covers it, both times one whose signer signs anyway
+ * first; else the largest ones, up to `maxCollateralInputs`, else the smallest UTxO holding tokens
+ * or a reference script alone. Given inputs that do not cover it are topped up so, after them and
+ * with them counted, unless `topUp` is false: then they are rejected.
  *
  * A return too small to be an output is left out, and the whole collateral is forfeited
  * instead, unless the total was given.
  */
 const collateralFor = (
-  fee: bigint,
+  terms: CollateralTerms,
   ctx: {
     params: Protocol;
     given: Utxo[];
     /** The collateral parts `given` comes from, for the part an error names */
     givenParts?: readonly TxPart[];
-    /** The collateral return part, which states `givenTotal` when it is given */
+    /** The collateral return part, which states the total when it is given */
     returnPart?: TxPart;
-    givenTotal?: bigint;
-    address: string;
     pool: readonly Utxo[];
+    /** Whether who signs for a UTxO of the pool signs whatever is put up */
+    signs: (utxo: Utxo) => boolean;
     /** Given inputs that do not cover the requirement get inputs from the pool added */
     topUp: boolean;
-    /** False: no return and no stated total; all of the inputs' lovelace is at stake */
-    withReturn: boolean;
     /** Without a return, the UTxOs left out of `pool` because they hold tokens */
     assetsLeftOut: number;
   },
 ): BalancedCollateral => {
   const { params } = ctx;
-  const percent = BigInt(params.collateralPercent);
-  const minimum = (fee * percent + 99n) / 100n;
-  const required = ctx.givenTotal ?? minimum;
+  const { maxCollateralInputs: maxInputs } = params;
+  const { minimum } = terms;
+  const required = requiredBy(terms);
+  const withReturn = terms.returnTo !== undefined;
   const fail = (
     message: string,
     details: { required: bigint; available: bigint },
@@ -1488,34 +2200,16 @@ const collateralFor = (
       details,
     });
   };
-  const lovelaceIn = (inputs: readonly Utxo[]) =>
-    inputs.reduce((total, u) => total + u.value.lovelace, 0n);
-
-  const cover = (inputs: Utxo[]): BalancedCollateral | undefined => {
-    const held = addValues(...inputs.map((u) => valueOf(u.value)));
-    if (held.coin < required) return undefined;
-    // Without a return the inputs are forfeited whole, and may hold nothing but lovelace
-    if (!ctx.withReturn)
-      return held.assets.size > 0 ? undefined : { inputs, total: held.coin };
-    const rest = subtractValues(held, coinValue(required));
-    if (isEmpty(rest)) return { inputs, total: required };
-    const output: TransactionOutputPrototype = {
-      address: ctx.address,
-      amount: toValuePrototype(rest),
-    };
-    if (coversMinCoin(output, params.coinsPerUtxoSize))
-      return { inputs, total: required, return: output };
-    if (rest.assets.size > 0 || ctx.givenTotal !== undefined) return undefined;
-    return { inputs, total: held.coin };
-  };
+  const cover = (inputs: Utxo[]) => covering(inputs, terms);
 
   /**
    * Inputs from the pool that make the collateral cover after `given`, each UTxO once and never
    * a given one, judged by what `cover` gives with them: the smallest lovelace-only UTxO without
    * a reference script that leaves a return worth making (nothing forfeited beyond the
-   * requirement), else the smallest of those that covers, else the largest ones, lovelace-only
-   * first, up to `room`, else the smallest of the others alone. Without a cover, the inputs the
-   * largest-first phase tried, and whether it ran out of UTxOs before `room`.
+   * requirement), else the smallest of those that covers, both times one whose signer signs anyway
+   * first; else the largest ones, lovelace-only first, up to `room`, else the smallest of the
+   * others alone. Without a cover, the inputs the largest-first phase tried, and whether it ran
+   * out of UTxOs before `room`.
    */
   const choose = (
     given: Utxo[],
@@ -1537,11 +2231,17 @@ const collateralFor = (
     const adaOnly = candidates
       .filter((u) => Object.keys(u.value).length === 1 && !u.script)
       .sort(byLovelace);
-    const withOne = adaOnly.map((u) => cover([...given, u]));
+    const withOne = adaOnly.flatMap((u) => {
+      const collateral = cover([...given, u]);
+      return collateral ? [{ collateral, signs: ctx.signs(u) }] : [];
+    });
+    const returned = withOne.filter((c) => c.collateral.total === required);
     const one =
-      withOne.find((c) => c?.total === required) ??
-      withOne.find((c) => c !== undefined);
-    if (one) return { found: one };
+      returned.find((c) => c.signs) ??
+      returned[0] ??
+      withOne.find((c) => c.signs) ??
+      withOne[0];
+    if (one) return { found: one.collateral };
     const others = candidates.filter((u) => !adaOnly.includes(u));
     const added: Utxo[] = [];
     for (const utxo of [...[...adaOnly].reverse(), ...others]) {
@@ -1665,12 +2365,12 @@ const collateralFor = (
 
   /** What a shortfall without a return adds when UTxOs holding tokens were left out */
   const withoutAssets =
-    ctx.withReturn || ctx.assetsLeftOut === 0
+    withReturn || ctx.assetsLeftOut === 0
       ? ""
       : "; UTxOs holding native assets cannot be collateral without a collateral return: give collateral inputs without assets, or drop `collateralReturn: false`";
   /** How the shortfall names a key-locked UTxO it could not find */
   const keyLocked =
-    ctx.withReturn || ctx.assetsLeftOut === 0
+    withReturn || ctx.assetsLeftOut === 0
       ? "key-locked UTxO"
       : "key-locked UTxO without native assets";
 
@@ -1691,15 +2391,15 @@ const collateralFor = (
     atFault: TxPart | undefined,
   ): BalancedCollateral => {
     const { given } = ctx;
-    const room = params.maxCollateralInputs - given.length;
+    const room = maxInputs - given.length;
     if (room <= 0)
       fail(
-        `${notCovered}, and no input can be added to them: a transaction puts up at most ${params.maxCollateralInputs}`,
+        `${notCovered}, and no input can be added to them: a transaction puts up at most ${maxInputs}`,
         { required, available: lovelaceIn(given) },
         atFault,
       );
     // Without a return, that choice is the whole choice; the other only names what it tried
-    const atStake = ctx.withReturn ? undefined : chooseAtStake(given, room);
+    const atStake = withReturn ? undefined : chooseAtStake(given, room);
     if (atStake) return atStake;
     const choice = choose(given, room);
     if (choice.found) return choice.found;
@@ -1737,7 +2437,7 @@ const collateralFor = (
     // The inputs are at fault: the collateral part, when one part gives them all
     const atFault =
       ctx.givenParts?.length === 1 ? ctx.givenParts[0] : undefined;
-    const notCovered = ctx.withReturn
+    const notCovered = withReturn
       ? `the collateral inputs cannot cover ${required} lovelace and return the rest`
       : `the collateral inputs cannot cover ${required} lovelace`;
     if (!ctx.topUp)
@@ -1745,11 +2445,9 @@ const collateralFor = (
     return topUpGiven(notCovered, atFault);
   }
 
-  const atStake = ctx.withReturn
-    ? undefined
-    : chooseAtStake([], params.maxCollateralInputs);
+  const atStake = withReturn ? undefined : chooseAtStake([], maxInputs);
   if (atStake) return atStake;
-  const choice = choose([], params.maxCollateralInputs);
+  const choice = choose([], maxInputs);
   if (choice.found) return choice.found;
   const { tried, usedUp } = choice;
   const shortfall = new TxBuildError(
@@ -1757,7 +2455,7 @@ const collateralFor = (
     (tried.length === 0
       ? `no ${keyLocked} is available to put up as collateral`
       : usedUp
-        ? `${allOf(tried.length, "be put up as collateral")} cover ${required} lovelace${ctx.withReturn ? " and return the rest" : ""}`
+        ? `${allOf(tried.length, "be put up as collateral")} cover ${required} lovelace${withReturn ? " and return the rest" : ""}`
         : `no ${tried.length} UTxOs cover the ${required} lovelace collateral`) +
       withoutAssets,
     { details: { required, available: lovelaceIn(tried) } },

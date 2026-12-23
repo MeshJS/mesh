@@ -42,9 +42,9 @@ import type {
  * Redeemers carry no index. The index depends on where the item they witness ends up once the
  * transaction is sorted, so it is assigned once, at assembly, from what the redeemer belongs to.
  *
- * A redeemer given as a function of the final transaction is the one content of a part that is
- * not data: the part keeps the function, uncalled, and assembly calls it. A part holding one
- * cannot be written as JSON.
+ * Two contents of a part may be functions, not data: a redeemer, of the final transaction, and the
+ * datum of an output that takes the change, of what the output holds in the end. The part keeps the
+ * function, uncalled, and the build calls it. A part holding one cannot be written as JSON.
  */
 
 /* ---------------------------------------------------------------------------------------------
@@ -600,6 +600,18 @@ export type CollateralReturnPart = PartBase & {
   readonly totalCollateral?: string;
 };
 
+/**
+ * The datum of an output that takes the change, from all the output holds and the fee. Called in
+ * every balancing round, so it is synchronous and keeps no state; what it throws leaves `build` as
+ * it is
+ */
+export type OutputDatumOf = (held: {
+  /** All the output holds, the change included */
+  readonly value: Assets;
+  /** The transaction's fee */
+  readonly fee: bigint;
+}) => OutputDatumInput;
+
 /** An output of the transaction, as in `TransactionOutputPrototype` but for its lovelace */
 export type OutputFragment = {
   readonly address: string;
@@ -618,6 +630,10 @@ export type OutputPart = PartBase & {
   readonly output: OutputFragment;
   /** A datum whose hash the output holds, published in the witness set */
   readonly embeddedDatum?: Readonly<PlutusDataVariant>;
+  /** The transaction's change goes into this output */
+  readonly change?: true;
+  /** The function that gives the output's datum once the change is in it, kept as given */
+  readonly datum?: { readonly type: "deferred"; readonly build: OutputDatumOf };
 };
 
 /**
@@ -640,6 +656,8 @@ export type WithdrawalPart = PartBase & {
   /** Lovelace withdrawn; left out to withdraw the whole balance, looked up before assembly */
   readonly amount?: string;
   readonly witness: KeyWitness | NativeWitness | PlutusWitness;
+  /** `"needed"`: only when the transaction cannot be made without it; left out: always */
+  readonly when?: "needed";
 };
 
 /**
@@ -815,6 +833,8 @@ export type Unresolved =
   | { readonly type: "exUnits" }
   /** The lovelace an output needs to hold */
   | { readonly type: "minCoin" }
+  /** The datum of an output that takes the change, given as a function of what it holds */
+  | { readonly type: "outputDatum" }
   /** The lovelace forfeited on script failure */
   | { readonly type: "totalCollateral" }
   /** The slot of a validity bound given as a time */

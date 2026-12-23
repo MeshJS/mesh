@@ -70,7 +70,12 @@ export const unresolved = (part: TxPart | LinkedPart): Unresolved[] => {
         ? [{ type: "totalCollateral" }]
         : [];
     case "output":
-      return part.output.amount.coin === undefined ? [{ type: "minCoin" }] : [];
+      return [
+        ...(part.output.amount.coin === undefined
+          ? [{ type: "minCoin" as const }]
+          : []),
+        ...(part.datum ? [{ type: "outputDatum" as const }] : []),
+      ];
     case "mint":
       return witnessGaps(part.witness);
     case "withdrawal": {

@@ -516,7 +516,7 @@ describe("TxBuilder: trace", () => {
     const seen: number[] = [];
     await builderWith().build(pay(25), {
       payer: { changeAddress: wallet, utxos: funds },
-      coinSelection: (_, candidates, { round }) => {
+      coinSelection: ({ candidates, round }) => {
         seen.push(round);
         return candidates.slice(0, 1);
       },

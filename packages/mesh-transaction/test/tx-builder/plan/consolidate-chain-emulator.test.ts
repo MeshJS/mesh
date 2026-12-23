@@ -185,7 +185,7 @@ describe.each(VALIDATORS)(
         const reserved = [keyOf(read), keyOf(putUp)];
         // The served step's selection takes the two first: its failed build selected them
         const returned: string[][] = [];
-        const theseFirst: SelectInputs = (need, candidates) => {
+        const theseFirst: SelectInputs = ({ need, candidates }) => {
           const sorted = [
             ...candidates.filter((utxo) => reserved.includes(keyOf(utxo))),
             ...candidates.filter((utxo) => !reserved.includes(keyOf(utxo))),
@@ -226,7 +226,7 @@ describe.each(VALIDATORS)(
         const a = plan.step("a");
         expect(a.referenceInputs.map(keyOf)).toEqual([keyOf(read)]);
         expect(a.collateral!.inputs.map(keyOf)).toEqual([keyOf(putUp)]);
-        expect(returned[0]!.slice(0, 2)).toEqual(reserved);
+        expect(returned[0]!.slice(0, 2).sort()).toEqual([...reserved].sort());
         const extra = consolidationsOf(plan);
         expect(extra.length).toBeGreaterThan(0);
         // The change of a is all b's: the first consolidation step stands on nothing

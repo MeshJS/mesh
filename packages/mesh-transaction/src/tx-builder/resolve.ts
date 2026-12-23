@@ -513,6 +513,22 @@ const rewardBalance = (info: unknown): string => {
 };
 
 /**
+ * What is left of a reward balance after the transactions before this one: nothing when one of
+ * them withdrew just that much, as a withdrawal takes all an account holds; else all of it,
+ * received since
+ */
+const leftOfBalance = (
+  address: string,
+  balance: string,
+  { withdrawn }: Pick<ResolveContext, "withdrawn">,
+): string =>
+  withdrawn?.some(
+    ([from, lovelace]) => from === address && lovelace === balance,
+  )
+    ? "0"
+    : balance;
+
+/**
  * The reward balances of the stake addresses whose whole balance is withdrawn, after the
  * transactions before this one
  */
@@ -547,11 +563,7 @@ const fetchRewardBalances = async (
         throw failed(error);
       }
       try {
-        const balance = rewardBalance(info);
-        const taken = ctx.withdrawn?.some(
-          ([from, lovelace]) => from === address && lovelace === balance,
-        );
-        balances.set(address, taken ? "0" : balance);
+        balances.set(address, leftOfBalance(address, rewardBalance(info), ctx));
       } catch (error) {
         throw failed(error);
       }
@@ -627,10 +639,16 @@ export const resolveParts = async (
           witness: resolveWitness(part, part.witness, ctx),
         } as TxPart);
       case "withdrawal": {
-        rewardCredential(ctxOf(part), part.rewardAddress!);
+        const address = part.rewardAddress!;
+        rewardCredential(ctxOf(part), address);
+        // One the transaction may do without is left out when a stated amount is withdrawn already
+        const stated =
+          part.amount !== undefined && part.when === "needed"
+            ? leftOfBalance(address, part.amount, ctx)
+            : part.amount;
         return freeze({
           ...part,
-          amount: part.amount ?? balances.get(part.rewardAddress!)!,
+          amount: stated ?? balances.get(address)!,
           witness: resolveWitness(part, part.witness, ctx),
         });
       }

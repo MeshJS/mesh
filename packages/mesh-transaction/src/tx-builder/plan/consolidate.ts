@@ -4,8 +4,14 @@ import { Address } from "@meshsdk/core-cst";
 import type { BuildOptions, BuiltTxData, TxBuilder } from "../builder";
 import type { OutputPart, TxPart, Utxo, ValidityPart } from "../parts/types";
 import type { PayerRead, PayerSource } from "../payer";
-import { bundleTokens, isKeyLocked, oversizedRoundOf } from "../balance";
+import {
+  answerOf,
+  isConsolidable,
+  isKeyLocked,
+  oversizedRoundOf,
+} from "../balance";
 import { foldTransactions, outRefKey } from "../chain";
+import { bundleTokens } from "../change";
 import { TxBuildError } from "../errors";
 import { outputSize } from "../fee";
 import { spend } from "../parts/inputs";
@@ -99,16 +105,6 @@ const uintBytes = (n: bigint | number) => {
 
 /** Bytes of a byte string of this length in CBOR */
 const bytesBytes = (length: number) => (length < 24 ? 1 : 2) + length;
-
-/**
- * Whether a step's failed build is one consolidation serves: TX_TOO_LARGE raised by balancing
- * because of what selection added (`details.cause: "selection"`), and not in a sweep
- * (`sendAllTo`). Never for `"parts"` or another error.
- */
-export const isConsolidable = (error: unknown): boolean =>
-  TxBuildError.is(error, "TX_TOO_LARGE") &&
-  error.details.cause === "selection" &&
-  oversizedRoundOf(error) !== undefined;
 
 /**
  * The out refs the parts name: those they spend, read (reference inputs and reference scripts)
@@ -314,7 +310,7 @@ export const buildConsolidation = async (
   const allowed = (utxo: Utxo) => {
     if (options.canSelect === undefined) return true;
     try {
-      return options.canSelect(plainUtxo(utxo)) === true;
+      return answerOf(options.canSelect, plainUtxo(utxo), "payment") !== false;
     } catch {
       return false;
     }
