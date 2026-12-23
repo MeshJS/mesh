@@ -30,13 +30,31 @@ Apache-2.0 License for more details.
  * SOFTWARE.
  */
 
-import { Cbor, CborBytes } from "@harmoniclabs/cbor";
-import { dataFromCbor } from "@harmoniclabs/plutus-data";
+import {
+  Cbor,
+  CborArray,
+  CborBytes,
+  CborMap,
+  CborObj,
+  CborTag,
+  CborUInt,
+} from "@harmoniclabs/cbor";
+import {
+  constrNumberToCborTag,
+  DataB,
+  DataConstr,
+  dataFromCbor,
+  DataI,
+  DataList,
+  DataMap,
+  dataToCborObj,
+  Data as ScriptData,
+} from "@harmoniclabs/plutus-data";
 import {
   Application,
-  encodeUPLC,
   parseUPLC,
   UPLCConst,
+  UPLCEncoder,
   UPLCProgram,
 } from "@harmoniclabs/uplc";
 
@@ -57,9 +75,78 @@ const supportedPlutusCoreVersions = [
 ];
 
 export type OutputEncoding =
-  | "SingleCBOR"
-  | "DoubleCBOR"
-  | "PurePlutusScriptBytes";
+  "SingleCBOR" | "DoubleCBOR" | "PurePlutusScriptBytes";
+
+// The ledger refuses a byte string of over 64 bytes unless it is cut into
+// chunks of at most 64.
+function bytesToCbor(bytes: Uint8Array): CborBytes {
+  if (bytes.length <= 64) return new CborBytes(bytes);
+
+  const chunks: CborBytes[] = [];
+  for (let start = 0; start < bytes.length; start += 64) {
+    chunks.push(new CborBytes(bytes.subarray(start, start + 64)));
+  }
+  return new CborBytes(chunks);
+}
+
+// An integer beyond 64 bits is a bignum: big-endian bytes of n under tag 2, or
+// of -1 - n under tag 3.
+function bignumToCbor(n: bigint): CborTag {
+  const hex = (n < 0n ? -1n - n : n).toString(16);
+  const bytes = Buffer.from(hex.length % 2 ? `0${hex}` : hex, "hex");
+  return new CborTag(n < 0n ? 3n : 2n, bytesToCbor(bytes));
+}
+
+// plutus-data 1.2 passes trailing chunks as a second constructor argument.
+// cbor 1.6 expects all chunks together. It also writes a bignum as one byte
+// string of any length and refuses an integer below -(2^64). Handle nested and
+// already-applied constants too, preserving the existing encoding of lists,
+// maps and tags.
+function scriptDataToCbor(data: ScriptData): CborObj {
+  if (data instanceof DataB) return bytesToCbor(data.bytes.toBuffer());
+
+  if (
+    data instanceof DataI &&
+    (data.int >= 1n << 64n || data.int < -(1n << 64n))
+  ) {
+    return bignumToCbor(data.int);
+  }
+
+  if (data instanceof DataMap) {
+    return new CborMap(
+      data.map.map(({ fst, snd }) => ({
+        k: scriptDataToCbor(fst),
+        v: scriptDataToCbor(snd),
+      })),
+      { indefinite: data.map.length > 0 },
+    );
+  }
+
+  if (data instanceof DataList) {
+    return new CborArray(data.list.map(scriptDataToCbor), {
+      indefinite: data.list.length > 0,
+    });
+  }
+
+  if (data instanceof DataConstr) {
+    const tag = constrNumberToCborTag(data.constr);
+    const fields = scriptDataToCbor(new DataList(data.fields));
+    return new CborTag(
+      tag,
+      tag === 102n
+        ? new CborArray([new CborUInt(data.constr), fields])
+        : fields,
+    );
+  }
+
+  return dataToCborObj(data);
+}
+
+class ScriptEncoder extends UPLCEncoder {
+  override encodeConstValueData(data: ScriptData) {
+    return this.encodeConstValueByteString(Cbor.encode(scriptDataToCbor(data)));
+  }
+}
 
 /**
  * Applies arguments to a Plutus script, effectively parameterizing the script with provided data.
@@ -98,7 +185,9 @@ const applyArgsToPlutusScript = (
   }
 
   const encodedProgram = new UPLCProgram(parsedProgram.version, body);
-  const newPlutusScriptBytes = encodeUPLC(encodedProgram).toBuffer().buffer;
+  const newPlutusScriptBytes = new ScriptEncoder()
+    .compile(encodedProgram)
+    .toBuffer().buffer;
   return applyEncoding(newPlutusScriptBytes, outputEncoding);
 };
 
