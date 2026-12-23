@@ -4,7 +4,7 @@
  * matches the derived/declared script address, but never validates datum *content* - that's
  * the resource server's responsibility.
  */
-import { dataFromCbor, dataToCbor } from "@harmoniclabs/plutus-data";
+import { dataFromCbor, eqData } from "@harmoniclabs/plutus-data";
 
 import { Data, mConStr } from "@meshsdk/common";
 import {
@@ -181,9 +181,7 @@ export const declaredDatumStatus = (
   if (extra.datum === undefined) return "ok";
   if (inlineDatumCbor === undefined) return "missing";
   try {
-    const canonical = (cbor: string) =>
-      dataToCbor(dataFromCbor(cbor)).toString();
-    return canonical(extra.datum) === canonical(inlineDatumCbor)
+    return eqData(dataFromCbor(extra.datum), dataFromCbor(inlineDatumCbor))
       ? "ok"
       : "mismatch";
   } catch {

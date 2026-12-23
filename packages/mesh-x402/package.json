@@ -38,12 +38,12 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.5",
-    "@harmoniclabs/cbor": "1.6.0",
-    "@harmoniclabs/plutus-data": "1.2.6",
-    "@meshsdk/common": "1.9.1",
-    "@meshsdk/core-cst": "1.9.1",
-    "@meshsdk/transaction": "1.9.1",
-    "@meshsdk/wallet": "1.9.1",
+    "@harmoniclabs/cbor": "2.1.0",
+    "@harmoniclabs/plutus-data": "2.1.1",
+    "@meshsdk/common": "^2.0.1",
+    "@meshsdk/core-cst": "^2.0.1",
+    "@meshsdk/transaction": "^2.0.1",
+    "@meshsdk/wallet": "^2.0.1",
     "@noble/hashes": "^1.5.0",
     "hono": "^4.6.0",
     "lz-string": "^1.5.0"

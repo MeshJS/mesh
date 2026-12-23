@@ -205,7 +205,7 @@ const asInt = (d: PlutusDataNode): bigint | null =>
   d instanceof DataI ? d.int : null;
 const asHex = (d: PlutusDataNode): string | null =>
   d instanceof DataB
-    ? Buffer.from(d.bytes.toBuffer()).toString("hex").toLowerCase()
+    ? Buffer.from(d.bytes).toString("hex").toLowerCase()
     : null;
 
 /** Cardano payment/stake credential hashes are Blake2b-224: 28 bytes = 56 hex chars. */

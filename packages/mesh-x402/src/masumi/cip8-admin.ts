@@ -244,7 +244,7 @@ export const computeDisputeWithdrawalDigest = async (
     new DataB(Buffer.from(ownRef.txHash, "hex")),
     new DataI(BigInt(ownRef.outputIndex)),
   ]);
-  const ownRefCbor = Buffer.from(dataToCbor(ownRefData).toString(), "hex");
+  const ownRefCbor = Buffer.from(dataToCbor(ownRefData));
   const disputeWithdrawalCbor = Buffer.concat([
     Buffer.from("d8799f", "hex"),
     ownRefCbor,

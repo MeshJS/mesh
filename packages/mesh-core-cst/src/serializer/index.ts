@@ -13,7 +13,6 @@ import {
   Cbor,
   CborArray,
   CborBytes,
-  CborString,
   CborTag,
   CborUInt,
 } from "@harmoniclabs/cbor";
@@ -408,40 +407,32 @@ export class CardanoSDKSerializer implements IMeshTxSerializer {
               break;
             }
           }
-          let taggedScript: CborTag = new CborTag(
+          const taggedScript = new CborTag(
             24,
-            Cbor.parse(
-              CborString.fromCborObj(
-                new CborBytes(
-                  Cbor.encode(
-                    new CborArray([
-                      new CborUInt(versionByte),
-                      new CborString(script.code).toCborObj(),
-                    ]),
-                  ).toBuffer(),
-                ),
+            new CborBytes(
+              Cbor.encode(
+                new CborArray([
+                  new CborUInt(versionByte),
+                  Cbor.parse(script.code),
+                ]),
               ),
             ),
           );
-          return Cbor.encode(taggedScript).toString();
+          return Buffer.from(Cbor.encode(taggedScript)).toString("hex");
         } else {
           const nativeScript = toNativeScript(script);
-          let taggedScript: CborTag = new CborTag(
+          const taggedScript = new CborTag(
             24,
-            Cbor.parse(
-              CborString.fromCborObj(
-                new CborBytes(
-                  Cbor.encode(
-                    new CborArray([
-                      new CborUInt(0),
-                      new CborString(nativeScript.toCbor()).toCborObj(),
-                    ]),
-                  ).toBuffer(),
-                ),
+            new CborBytes(
+              Cbor.encode(
+                new CborArray([
+                  new CborUInt(0),
+                  Cbor.parse(nativeScript.toCbor()),
+                ]),
               ),
             ),
           );
-          return Cbor.encode(taggedScript).toString();
+          return Buffer.from(Cbor.encode(taggedScript)).toString("hex");
         }
       },
     },

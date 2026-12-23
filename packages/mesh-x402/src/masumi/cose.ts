@@ -158,7 +158,7 @@ export const verifySellerTermsSignature = async (
         new CborBytes(new Uint8Array()),
         new CborBytes(payload.bytes),
       ]),
-    ).toBuffer();
+    );
     return publicKey.verify(
       Crypto.Ed25519Signature.fromHex(
         Buffer.from(signature.bytes).toString(

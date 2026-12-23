@@ -96,9 +96,7 @@ class CoseSign1 {
     let protectedSerialized = new CborBytes(Buffer.alloc(0));
 
     if (this.protectedMap.map.length !== 0) {
-      protectedSerialized = new CborBytes(
-        Cbor.encode(this.protectedMap).toBuffer(),
-      );
+      protectedSerialized = new CborBytes(Cbor.encode(this.protectedMap));
     }
 
     if (!this.payload) throw Error("Invalid payload");
@@ -110,7 +108,7 @@ class CoseSign1 {
       this.payload,
     ]);
 
-    return Buffer.from(Cbor.encode(structure).toBuffer());
+    return Buffer.from(Cbor.encode(structure));
   }
 
   buildMessage(signature: Buffer): Buffer {
@@ -118,9 +116,7 @@ class CoseSign1 {
 
     let protectedSerialized = new CborBytes(Buffer.alloc(0));
     if (this.protectedMap.map.length !== 0) {
-      protectedSerialized = new CborBytes(
-        Cbor.encode(this.protectedMap).toBuffer(),
-      );
+      protectedSerialized = new CborBytes(Cbor.encode(this.protectedMap));
     }
 
     if (!this.payload) throw Error("Invalid payload");
@@ -132,7 +128,7 @@ class CoseSign1 {
       this.signature,
     ]);
 
-    return Buffer.from(Cbor.encode(coseSign1).toBuffer());
+    return Buffer.from(Cbor.encode(coseSign1));
   }
 
   verifySignature({
@@ -252,7 +248,7 @@ const getCoseKeyFromPublicKey = (cbor: string): Buffer => {
     k: new CborNegInt(-2),
     v: new CborBytes(Buffer.from(cbor, "hex")),
   });
-  return Buffer.from(Cbor.encode(new CborMap(coseKeyMap)).toBuffer());
+  return Buffer.from(Cbor.encode(new CborMap(coseKeyMap)));
 };
 
 export { CoseSign1, getPublicKeyFromCoseKey, getCoseKeyFromPublicKey };
