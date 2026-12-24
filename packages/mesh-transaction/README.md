@@ -666,7 +666,11 @@ await swapPlan.run();
 - **What it uses is kept for it.** What it spends no other step spends or selects, and what it
   reads or puts up as collateral no step the plan builds spends or selects, before it or after.
   A part that spends such an output, and two steps that spend one output, are `INVALID_OPTION`
-  (`steps`). Two steps may read one output, or put up one UTxO as collateral.
+  (`steps`). Two steps may read one output, or put up one UTxO as collateral. The rewards it
+  withdraws are kept for it too: a step before it that withdraws from the same account is
+  `INVALID_OPTION` (`steps`). After a step that is in a block, and after a transaction of `after`,
+  the same amount is; another one is taken for rewards received since, and left to the ledger. A
+  step after it withdraws `0` with `"all"`.
 - **A step that never expires.** Without an end of validity (`NEVER_EXPIRES`) `plan.until` is
   undefined, and the plan is not `stopped` while the step may still land. Never sent, with an
   input another transaction spent, it can never land, but the plan cannot tell who spent the
@@ -681,12 +685,13 @@ await swapPlan.run();
 
 Payments of one payer that are not steps of one plan are chained with `after`: a transaction of
 `build()`, a plan, or a list. Their inputs are not selected again, their change at this build's
-change address is, and their outputs can be named by out ref without a lookup. A plan there
-stands for its steps that are in a block and not final, or may still land; a step built on a plan
-that never lands is not `orphaned`, it expires by its own deadline. Without `after` the second
-may select an input the first spends, and only the ledger catches it. Outputs paid to another,
-and change at another address, are never selected, though a part may spend them by out ref. A
-batch reads the payer once and folds the transactions with `utxosAfter`:
+change address is, and their outputs can be named by out ref without a lookup. The rewards they
+withdraw are gone: a withdrawal of `"all"` from the same account takes `0`, as in a later step of
+one plan. A plan there stands for its steps that are in a block and not final, or may still land; a
+step built on a plan that never lands is not `orphaned`, it expires by its own deadline. Without
+`after` the second may select an input the first spends, and only the ledger catches it. Outputs
+paid to another, and change at another address, are never selected, though a part may spend them by
+out ref. A batch reads the payer once and folds the transactions with `utxosAfter`:
 
 ```ts
 import { utxosAfter } from "@meshsdk/transaction";
@@ -2130,10 +2135,18 @@ built.redeemers; // [{ tag: "SPEND", index, exUnits, data, label: "unlock", part
 
 - Redeemers given without `exUnits` are evaluated with the builder's evaluator, and the transaction
   is balanced again with the evaluated units until they settle. Units given on a redeemer are
-  checked by the evaluator (`EXUNITS_TOO_LOW` when they are short); after `evaluator: null` they
-  are taken as given. A Plutus build whose redeemers have no units yet is balanced first with an
-  upper estimate of the fee, so a payer short by less than that estimate can get
-  `INSUFFICIENT_FUNDS`; stating the units avoids it.
+  checked by the evaluator (`EXUNITS_TOO_LOW` when they are short); after `evaluator: null` they are
+  taken as given. A Plutus build whose redeemers have no units yet is balanced first with an upper
+  estimate of the fee, and with lower ones when the payer cannot cover that, or what is selected for
+  it does not fit, so a payer needs no more than with the units stated. When it cannot pay even for
+  scripts that take nothing, the need `INSUFFICIENT_FUNDS` reports is of the upper estimate, and the
+  message says so. A script is run on that transaction, estimated fee included: when one fails
+  there, as a script that bounds the fee may, or takes more than the units stated for it, they are
+  all run once more at the fee without their units, and only what fails there too is
+  `EVALUATION_FAILED` or `EXUNITS_TOO_LOW`. A script keeps the most units it took in a round: when
+  the estimate selected one input more, the fee may be some hundredths of an ada higher than with
+  the units stated, and at the very limits of a transaction the build may be refused for them;
+  stating the units avoids both.
 - Script `code` is taken flat or in one or two CBOR wrappings (a blueprint's `compiledCode` as it
   is), and `builder.scriptAddress(script)` gives the same address the parts check against. It is
   written in two wrappings, each in its shortest form, the one the ledger hashes: the hash and the
@@ -2531,7 +2544,7 @@ for no time, where on a known network it keeps them until the epoch ends.
 | `canSelect`                   | which of the payer's UTxOs may be selected for payment and collateral; UTxOs the parts read and script-locked UTxOs are never selected; it gets a `Utxo`                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `coinSelection`               | a `SelectInputs` function that replaces the built-in selection of this build (each token from its largest holders, then lovelace), called `(need, candidates, context)`: `need` is an `Assets` (`lovelace` always there, a token only when short), the candidates are `Utxo`s; it returns out refs (the candidates themselves will do), and every one must name a candidate (`INVALID_SELECTION`); an entry without a string `txHash` and a number `outputIndex`, a Mesh `UTxO` among them, is `INVALID_OPTION`; the change stays with the built-in rule |
 | `sendAllTo`                   | spend every selectable UTxO and send what is left to this address                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `after`                       | `BuiltTxData` or `TxPlan` (its steps that are in a block and not final, or may still land), or a list: transactions not yet seen by the provider. Each is read from its own bytes (`tx`), up to the `maxTxSize` of the builder's `params`, else 65 536 bytes: what it spends and the outputs it makes are those of the bytes, never those an object states, and of the object only its change marks are taken. Their inputs are not selected, their change at this build's change address is, their outputs can be named by out ref without a lookup     |
+| `after`                       | `BuiltTxData` or `TxPlan` (its steps that are in a block and not final, or may still land), or a list: transactions not yet seen by the provider. Each is read from its own bytes (`tx`), up to the `maxTxSize` of the builder's `params`, else 65 536 bytes; of the object itself only its change marks are taken. Their inputs are not selected, their change at this build's change address is, their outputs can be named by out ref without a lookup, and a withdrawal of `"all"` takes nothing they have withdrawn                                 |
 | `knownUtxos`                  | outputs the parts may name by out ref that the provider may not know yet, in any form of `UtxoInput`, only the entries for the out refs the parts name read, each other passed over with its out ref alone read; handed to every evaluator; listing one makes it neither selectable nor unselectable (a payer UTxO listed here may still be selected, and reaches the evaluator as the payer lists it). A plan records the reader's copy of each entry and reads it when a step names it, a step added later too (`plan.add`, `replan`)                  |
 | `fee`                         | goes into the body as given; `FEE_TOO_LOW { fee, minFee }` when the final transaction's minimum fee is higher; `FEE_ABOVE_MINIMUM` warns when it is above                                                                                                                                                                                                                                                                                                                                                                                                |
 | `registeredPools`             | operator key hashes of pools already registered                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |

@@ -47,7 +47,7 @@ import type {
 } from "./balance";
 import type { BuiltTx, BuiltTxJSON } from "./built-tx";
 import type { ChainedTx } from "./chain";
-import type { PartFailure } from "./errors";
+import type { AnyTxBuildError, PartFailure } from "./errors";
 import type { NetworkEntry } from "./network";
 import type {
   CredentialInput,
@@ -784,10 +784,27 @@ const PARAMS_ALLOWED = "a whole Protocol";
 const AFTER_ALLOWED =
   "a transaction built by TxBuilder.build, fromCbor or restore (its tx and outputs), a plan, or a list of them";
 
+/** What a transaction withdraws: lovelace by reward address, in bech32 */
+type Withdrawals = Readonly<Record<string, string>>;
+
 /**
- * A transaction of `after` as the build reads it: what it spends, its outputs, its change marked
+ * A transaction of `after` as the build reads it: what it spends, its outputs, its change marked,
+ * what it withdraws
  */
-type AfterTx = ChainedTx & { txHash: string; outputs: BuiltOutput[] };
+type AfterTx = ChainedTx & {
+  txHash: string;
+  outputs: BuiltOutput[];
+  withdrawals: Withdrawals;
+};
+
+/**
+ * What a transaction withdraws. An entry of `after` that was read from its bytes, and one that
+ * stands for a final step, states it; a built transaction has it in its prototype
+ */
+export const withdrawalsOf = (tx: BuiltTxData): Withdrawals =>
+  (tx as { withdrawals?: Withdrawals }).withdrawals ??
+  tx.prototype.body.withdrawals ??
+  {};
 
 /** An entry of a list option that is not of its type, with why */
 const invalidEntry = (
@@ -840,11 +857,11 @@ export const afterBound = (params?: { maxTxSize?: unknown }): number =>
 
 /**
  * What a transaction's own bytes say of what it spends and makes: the hash of its body, the out
- * refs of its inputs in body order, and its outputs as the UTxOs they become, read as
- * `fromCbor` reads the outputs of a body after the same walk, with its bounds on nesting and
- * work, and on size up to `maxBytes`: a transaction of `after` is the application's own, and may
- * be larger than the default maximum where the network allows it. Undefined for a value no
- * transaction is read from. It makes no request
+ * refs of its inputs in body order, what it withdraws, and its outputs as the UTxOs they
+ * become, read as `fromCbor` reads the outputs of a body after the same walk, with its bounds on
+ * nesting and work, and on size up to `maxBytes`: a transaction of `after` is the application's
+ * own, and may be larger than the default maximum where the network allows it. Undefined for a
+ * value no transaction is read from. It makes no request
  */
 export const readTxBytes = (
   tx: unknown,
@@ -854,6 +871,7 @@ export const readTxBytes = (
       readonly txHash: string;
       readonly inputs: { txHash: string; outputIndex: number }[];
       readonly outputs: Utxo[];
+      readonly withdrawals: Withdrawals;
     }
   | undefined => {
   if (typeof tx !== "string") return undefined;
@@ -871,6 +889,12 @@ export const readTxBytes = (
           outputIndex: Number(input.index()),
         })),
       outputs: body.outputs().map((output, i) => outputAsUtxo(txId, i, output)),
+      withdrawals: Object.fromEntries(
+        Array.from(body.withdrawals() ?? [], ([address, amount]) => [
+          address,
+          amount.toString(),
+        ]),
+      ),
     };
   } catch {
     return undefined;
@@ -993,6 +1017,7 @@ export const readAfter = (after: unknown, maxBytes: number): BuiltTxData[] => {
       inputs: read.inputs,
       outputs,
       change: outputs.filter((output) => output.change === true),
+      withdrawals: read.withdrawals,
     }) as unknown as BuiltTxData;
   });
 };
@@ -1020,6 +1045,7 @@ const toAfter = (after: unknown, maxBytes: number): AfterTx[] =>
             change: true as const,
           }),
         })),
+        withdrawals: withdrawalsOf(tx),
       };
     } catch (error) {
       throw invalidEntry(
@@ -1368,6 +1394,11 @@ const attemptCall = async <T>(
 /** Most evaluation rounds; the second one normally settles the execution units */
 const MAX_EVALUATION_ROUNDS = 5;
 
+/** Halved so many times, the placeholder units are none */
+const NO_UNITS = 64;
+/** How many times they are halved, try after try, once the fee of all of them is refused */
+const PLACEHOLDER_HALVINGS: readonly number[] = [3, 6, 9];
+
 const EVALUATOR_TAGS: Record<RedeemerTagType, AssembledRedeemer["tag"]> = {
   SPEND: "SPEND",
   MINT: "MINT",
@@ -1502,6 +1533,22 @@ const withExUnits = (part: TxPart, exUnits: ExUnitsPrototype): TxPart => {
   } as TxPart);
 };
 
+/** Units halved `times` times, rounded down */
+const halved = (units: ExUnitsPrototype, times: number): ExUnitsPrototype => ({
+  mem: (BigInt(units.mem) >> BigInt(times)).toString(),
+  steps: (BigInt(units.steps) >> BigInt(times)).toString(),
+});
+
+/**
+ * Whether what a round refuses may pass at a lower fee: the payer has too little lovelace, and
+ * enough of each token, or what is selected for the fee does not fit a transaction or an output
+ */
+const mayBeOverstated = (error: unknown): error is AnyTxBuildError =>
+  TxBuildError.is(error, "INSUFFICIENT_FUNDS")
+    ? error.details.unit === "lovelace"
+    : TxBuildError.is(error, "TX_TOO_LARGE") ||
+      TxBuildError.is(error, "VALUE_TOO_LARGE");
+
 const exceeds = (a: ExUnitsPrototype, b: ExUnitsPrototype) =>
   BigInt(a.mem) > BigInt(b.mem) || BigInt(a.steps) > BigInt(b.steps);
 
@@ -1512,6 +1559,33 @@ const maxUnits = (
   mem: (BigInt(a.mem) > BigInt(b.mem) ? a.mem : b.mem).toString(),
   steps: (BigInt(a.steps) > BigInt(b.steps) ? a.steps : b.steps).toString(),
 });
+
+/**
+ * EXUNITS_TOO_LOW for the first redeemer that took more than the units it states, if any
+ * @param results What each redeemer took, by its tag and index
+ * @param statedBy The units a part states for its redeemer
+ */
+const unitsTooLow = (
+  redeemers: readonly AssembledRedeemer[],
+  results: ReadonlyMap<string, ExUnitsPrototype>,
+  statedBy: (part: TxPart) => ExUnitsPrototype | undefined,
+): TxBuildError<"EXUNITS_TOO_LOW"> | undefined => {
+  for (const { tag, index, part, label } of redeemers) {
+    const needed = results.get(`${tag}:${index}`);
+    const stated = statedBy(part);
+    if (needed && stated && exceeds(needed, stated))
+      return new TxBuildError(
+        "EXUNITS_TOO_LOW",
+        `the script needs ${needed.mem} memory and ${needed.steps} steps, more than the ${stated.mem} and ${stated.steps} its redeemer states`,
+        {
+          part: part.kind,
+          label,
+          details: { needed: toBudget(needed), given: toBudget(stated) },
+        },
+      );
+  }
+  return undefined;
+};
 
 /**
  * MISSING_PARAMETER (`params`) of a call that needs protocol parameters on a builder given neither
@@ -2727,6 +2801,7 @@ export class TxBuilder {
             fetched = outRefs;
           },
           onPlaced: refuseScripts,
+          withdrawn: after.flatMap((tx) => Object.entries(tx.withdrawals)),
           ...(declared && { unread: declared.unread }),
         }),
       ]),
@@ -2849,15 +2924,65 @@ export class TxBuilder {
       }
     };
 
-    for (let round = 0; round < MAX_EVALUATION_ROUNDS; round++) {
+    /** Balances a round, the units of the scripts not evaluated yet halved `halvings` times */
+    const roundAt = async (halvings: number) => {
+      const provisional = evaluated.size < open.length;
       const roundParts = filled.map((part, i) => {
         const exUnits = units.get(i);
-        return exUnits ? withExUnits(part, exUnits) : part;
+        if (!exUnits) return part;
+        return withExUnits(
+          part,
+          evaluated.has(i) ? exUnits : halved(exUnits, halvings),
+        );
       });
-      const balanced = await balanceRound(
+      return {
         roundParts,
-        evaluated.size < open.length,
-      );
+        balanced: await balanceRound(roundParts, provisional),
+        /** Whether its fee is of placeholder units */
+        overstated: provisional && fee === undefined && halvings < NO_UNITS,
+      };
+    };
+    /**
+     * How the scripts failed at a fee of placeholder units. A script may refuse what only the
+     * estimate makes, a fee past its own bound or an input selected for that fee, or take more
+     * there than the units stated for it: they are run once more, at the fee without their units
+     */
+    let failed: unknown;
+    /**
+     * The round before evaluation. Its placeholder units overstate the fee. When that is refused,
+     * the round without any units says whether a lower fee may pass, and smaller ones are tried,
+     * for the evaluator to say what the scripts take. What is refused without any is refused for
+     * certain: with the first error when the two are of one kind, as its need is an upper bound
+     */
+    const firstRound = async () => {
+      let refused: AnyTxBuildError | undefined;
+      if (failed === undefined)
+        try {
+          return await roundAt(0);
+        } catch (error) {
+          if (fee !== undefined || !mayBeOverstated(error)) throw error;
+          refused = error;
+        }
+      let least: Awaited<ReturnType<typeof roundAt>>;
+      try {
+        least = await roundAt(NO_UNITS);
+      } catch (error) {
+        if (!mayBeOverstated(error)) throw error;
+        throw failed ?? (refused?.code === error.code ? refused : error);
+      }
+      if (failed === undefined)
+        for (const halvings of PLACEHOLDER_HALVINGS)
+          try {
+            return await roundAt(halvings);
+          } catch (error) {
+            if (!mayBeOverstated(error)) throw error;
+          }
+      return least;
+    };
+
+    for (let round = 0; round < MAX_EVALUATION_ROUNDS; round++) {
+      const { roundParts, balanced, overstated } =
+        evaluated.size < open.length ? await firstRound() : await roundAt(0);
       if (redeemerParts.length === 0 || !this.evaluator)
         return this.finish(balanced, params, costModels, warnings, fee, {
           known,
@@ -2868,10 +2993,18 @@ export class TxBuilder {
       // A serializer's answer that is no transaction is its own fault, not the scripts'
       if (this.serializer) this.txHashOf(tx);
       throwIfAborted(signal);
-      const results = await abortable(
-        this.evaluate(tx, balanced, known, handed, costModels),
-        signal,
-      );
+      let results: Map<string, ExUnitsPrototype>;
+      try {
+        results = await abortable(
+          this.evaluate(tx, balanced, known, handed, costModels),
+          signal,
+        );
+      } catch (error) {
+        if (!TxBuildError.is(error, "EVALUATION_FAILED")) throw error;
+        if (!overstated) throw failed ?? error;
+        failed = error;
+        continue;
+      }
       emit({
         type: "evaluated",
         round,
@@ -2881,6 +3014,14 @@ export class TxBuilder {
       });
       // Redeemers belong to the very part objects given to balancing
       const position = new Map(roundParts.map((part, i) => [part, i]));
+      const tooLow = unitsTooLow(
+        balanced.assembled.redeemers,
+        results,
+        (part) => given.get(position.get(part)!),
+      );
+      if (tooLow && !overstated) throw tooLow;
+      failed = tooLow;
+      if (tooLow) continue;
 
       let settled = true;
       for (const redeemer of balanced.assembled.redeemers) {
@@ -2896,20 +3037,7 @@ export class TxBuilder {
               details: { tx, failures: [] },
             },
           );
-        const fixed = given.get(i);
-        if (fixed) {
-          if (exceeds(result, fixed))
-            throw new TxBuildError(
-              "EXUNITS_TOO_LOW",
-              `the script needs ${result.mem} memory and ${result.steps} steps, more than the ${fixed.mem} and ${fixed.steps} its redeemer states`,
-              {
-                part: redeemer.part.kind,
-                label: redeemer.label,
-                details: { needed: toBudget(result), given: toBudget(fixed) },
-              },
-            );
-          continue;
-        }
+        if (given.has(i)) continue;
         const current = units.get(i)!;
         if (!evaluated.has(i)) {
           units.set(i, result);

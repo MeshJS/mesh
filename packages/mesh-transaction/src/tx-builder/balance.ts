@@ -52,7 +52,8 @@ import { placeholderWitnesses, pricedSigners } from "./witnesses";
  * is short. It answers with the out refs of the candidates it selects (the candidates
  * themselves will do): each must name a candidate (else INVALID_SELECTION), and a non-empty
  * need must get at least one (else INSUFFICIENT_FUNDS). Until the scripts are evaluated,
- * `context.fee` is an upper estimate, and so is a need of lovelace.
+ * `context.fee` is an upper estimate, and so is a need of lovelace; when what is selected for it
+ * is not enough, or does not fit, the function is called again with lower ones.
  */
 export type SelectInputs = (
   need: Assets,

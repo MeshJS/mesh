@@ -1,3 +1,5 @@
+import type { NetworkConfig } from "@meshsdk/common";
+
 import type {
   BuildEvent,
   BuildOptions,
@@ -45,6 +47,7 @@ import {
   ownAfterEntry,
   PLAN_UTXOS,
   readAfter,
+  withdrawalsOf,
 } from "../builder";
 import { BuiltTx, isBuiltHere } from "../built-tx";
 import { knownEntries, knownEntryRefused, toKnownUtxos } from "../chain";
@@ -63,6 +66,7 @@ import { validity } from "../parts/scalars";
 import { isLinkedPart } from "../parts/unresolved";
 import { plainUtxo, utxoCopy, utxoKey } from "../parts/utxo";
 import { changeAddressOf, givenPayerEntries, toPayerSource } from "../payer";
+import { withRewardAddress } from "../resolve";
 import { readTransactionItems } from "../sign";
 import { MAX_TX_BYTES, scanTransaction } from "../tx-scan";
 import { addValues, fromMultiAsset, negate, valueOf } from "../value";
@@ -2116,6 +2120,54 @@ const keptAmong = (
 };
 
 /**
+ * Refuses a step that withdraws the rewards of an account a step given built after it withdraws
+ * from: the ledger lets an account be withdrawn from whole alone, so that step could never land
+ * once this one has
+ */
+const refuseTakenRewards = (
+  name: string,
+  parts: readonly TxPart[],
+  later: readonly { readonly name: string; readonly built: BuiltTxData }[],
+  network: NetworkConfig,
+) => {
+  for (const each of parts) {
+    const part = withRewardAddress(each, network);
+    if (part.kind !== "withdrawal" || part.amount === "0") continue;
+    const address = part.rewardAddress!;
+    const taker = later.find(
+      ({ built }) => BigInt(withdrawalsOf(built)[address] ?? 0) > 0n,
+    );
+    if (taker !== undefined)
+      throw invalidSteps(
+        `step ${JSON.stringify(name)} withdraws the rewards of ${address}, which step ${JSON.stringify(taker.name)}, given built, withdraws after it: rewards are withdrawn whole, so step ${JSON.stringify(taker.name)} could never land. Give it before step ${JSON.stringify(name)}, or leave this withdrawal out`,
+      );
+  }
+};
+
+/**
+ * The first of these transactions that withdraws from an account this one withdraws from: it leaves
+ * the account with nothing, as rewards are withdrawn whole. After one that may be in a block another
+ * amount is another balance: what the account has received since
+ */
+const emptiedBefore = (
+  built: BuiltTxData,
+  before: readonly { readonly built: BuiltTxData; readonly landed: boolean }[],
+): { address: string; by: BuiltTxData } | undefined => {
+  const own = Object.entries(withdrawalsOf(built)).filter(
+    ([, amount]) => BigInt(amount) > 0n,
+  );
+  for (const { built: by, landed } of before) {
+    const withdrawn = withdrawalsOf(by);
+    const found = own.find(([address, amount]) => {
+      const taken = BigInt(withdrawn[address] ?? 0);
+      return landed ? taken === BigInt(amount) : taken > 0n;
+    });
+    if (found !== undefined) return { address: found[0], by };
+  }
+  return undefined;
+};
+
+/**
  * Reads every step given built, in order, before any step is built: each through
  * `builder.fromCbor`, the public reader, from the bytes given or the object's `partialTx`, with
  * the UTxOs the plan knows: the outputs of the steps before and of the steps given built before
@@ -2130,7 +2182,7 @@ const keptAmong = (
  *   TxBuildError INVALID_OPTION (`steps`) for a transaction a record does not hold, an object
  *   that lists another number of outputs, a transaction the plan has under another name, and
  *   one that spends an output a step before, a step given built before it or a transaction of
- *   `after` spends; ABORTED
+ *   `after` spends, or withdraws from an account one of them leaves empty; ABORTED
  */
 const readPrebuilt = async (
   builder: TxBuilder,
@@ -2250,6 +2302,28 @@ const readPrebuilt = async (
         throw invalidSteps(
           `step ${JSON.stringify(name)} spends ${afterSpender.outRef}, which the transaction ${afterSpender.name} of after spends: two transactions never spend one output`,
         );
+      // Nor is an account withdrawn from that one of them has emptied; one a final step has may
+      // have received rewards since
+      const earlier = [
+        ...context.before
+          .filter((each) => !each.final)
+          .map((each) => ({
+            name: each.name,
+            built: each.built,
+            landed: each.included === true,
+          })),
+        ...done.map((each) => ({ ...each, landed: false })),
+      ];
+      const emptied = emptiedBefore(built, [
+        ...earlier,
+        ...context.after.map((each) => ({ built: each, landed: true })),
+      ]);
+      if (emptied !== undefined) {
+        const step = earlier.find((each) => each.built === emptied.by);
+        throw invalidSteps(
+          `step ${JSON.stringify(name)} withdraws the rewards of ${emptied.address}, which ${step === undefined ? `the transaction ${emptied.by.txHash} of after` : `step ${JSON.stringify(step.name)}`} withdraws before it: rewards are withdrawn whole, so step ${JSON.stringify(name)} could never land`,
+        );
+      }
       read.set(name, {
         built,
         witnesses: record.witnesses,
@@ -2322,11 +2396,12 @@ const withParkedOpen = (
 /**
  * A transaction of `after` of a build: a step as it is, and a final step with its inputs alone,
  * so that what it spent is never selected, named or put up, and what it left is taken from the
- * payer's read, since it may be spent by now
+ * payer's read, since it may be spent by now; and the rewards of the accounts it withdrew from,
+ * from the provider's
  */
 export const asAfter = <T extends BuiltTxData>(built: T, final: boolean): T => {
   if (!final) return ownAfterEntry(built);
-  const alone = { ...built, outputs: [], change: [] };
+  const alone = { ...built, outputs: [], change: [], withdrawals: {} };
   INPUTS_ALONE.add(alone);
   return ownAfterEntry(alone);
 };
@@ -2399,8 +2474,9 @@ const warn = (
  * takes its place among the steps in the order given. A step the loop builds gets in `after`
  * each such step before it whole, and each one after it with its inputs alone, so that nothing
  * such a step spends is selected or spent by another; nor is what such a step that is not final
- * reads or puts up as collateral, a part that spends it being INVALID_OPTION (`steps`). Such a
- * step is of a payer only by its outputs marked change at that payer's change address
+ * reads or puts up as collateral, a part that spends it being INVALID_OPTION (`steps`), as is
+ * one that withdraws the rewards such a step after it withdraws. Such a step is of a payer only
+ * by its outputs marked change at that payer's change address
  * @throws as `makePlan` throws of building its steps, each error with the step's name at the
  *   start of its message; TxBuildError TX_TOO_LARGE (`cause: "selection"`) for a step that
  *   needs more consolidation steps than the plan allows, whose consolidation step cannot be
@@ -2528,6 +2604,7 @@ const buildSteps = async (
         all,
         given.slice(index + 1).map((each) => each.name),
       );
+      refuseTakenRewards(name, filled, later, builder.network);
       // What a step given built that is not final reads or puts up, before this step or after
       // it, this step neither spends nor selects
       const keepers = [
