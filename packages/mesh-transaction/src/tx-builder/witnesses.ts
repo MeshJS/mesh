@@ -378,6 +378,82 @@ export const countedKeys = (
   signers: Pick<TxSigners, "keys" | "nativeScripts">,
 ): string[] => askedKeys(signers).map(({ keyHash }) => keyHash);
 
+/** The slots a transaction is valid in: from the first on, before the second */
+type ValidSlots = {
+  readonly invalidBefore?: number | string;
+  readonly invalidHereafter?: number | string;
+};
+
+/**
+ * Whether a native script holds, as the ledger judges it, by the keys that signed and the slots the
+ * transaction is valid in
+ */
+const nativeScriptHolds = (
+  script: NativeScriptPrototype,
+  signed: (keyHash: string) => boolean,
+  validity: ValidSlots,
+): boolean => {
+  const holds = (each: NativeScriptPrototype) =>
+    nativeScriptHolds(each, signed, validity);
+  switch (script.type) {
+    case "SCRIPT_PUBKEY":
+      return signed(script.value.addr_keyhash.toLowerCase());
+    case "SCRIPT_ALL":
+      return script.value.native_scripts.every(holds);
+    case "SCRIPT_ANY":
+      return script.value.native_scripts.some(holds);
+    case "SCRIPT_N_OF_K":
+      return (
+        BigInt(script.value.native_scripts.filter(holds).length) >=
+        BigInt(script.value.n)
+      );
+    case "TIMELOCK_START":
+      return (
+        validity.invalidBefore !== undefined &&
+        BigInt(script.value.slot) <= BigInt(validity.invalidBefore)
+      );
+    case "TIMELOCK_EXPIRY":
+      return (
+        validity.invalidHereafter !== undefined &&
+        BigInt(validity.invalidHereafter) <= BigInt(script.value.slot)
+      );
+    default:
+      return true;
+  }
+};
+
+/**
+ * Whether signatures are what the native scripts of a transaction lack: with those it has the
+ * ledger refuses it, and with one of every key they name it does not. A script that fails by the
+ * slots the transaction is valid in lacks none
+ * @param signed The hashes of the keys that signed it, in lower case
+ */
+export const scriptsLackSignatures = (
+  scripts: readonly NativeScriptPrototype[],
+  signed: ReadonlySet<string>,
+  validity: ValidSlots = {},
+): boolean =>
+  scripts.some(
+    (script) =>
+      !nativeScriptHolds(script, (hash) => signed.has(hash), validity),
+  ) &&
+  scripts.every((script) => nativeScriptHolds(script, () => true, validity));
+
+/**
+ * Whether the native script of a witness cannot hold in a transaction valid in these slots, whoever
+ * signs it, by its time locks. Not for one whose reference output is not read
+ */
+export const staysClosed = (
+  witness: NativeWitness,
+  validity: ValidSlots = {},
+): boolean => {
+  const native = nativeScriptOf(witness.script);
+  return (
+    native !== undefined &&
+    !nativeScriptHolds(native.script, () => true, validity)
+  );
+};
+
 /** What was collected, as `TxSigners` */
 export const signersOf = (collected: Collected): TxSigners => {
   const keys = Array.from(collected.keys, ([keyHash, roles]) => ({

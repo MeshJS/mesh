@@ -498,6 +498,8 @@ describe("TxBuilder: after", () => {
       given: 1,
       selectable: 0,
       scriptLocked: 0,
+      timeLocked: 0,
+      scriptMissing: 0,
       excludedByFilter: 0,
       readByParts: 0,
       spentByAfter: 1,

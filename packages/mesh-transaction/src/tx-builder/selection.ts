@@ -11,7 +11,7 @@ export type SelectionUse = "payment" | "collateral";
  * - `true`: yes;
  * - `"last"`: only when the transaction cannot be made without it. The build is tried without
  *   these UTxOs first; when that fails for lack of funds or of collateral, or for the size of the
- *   transaction or of a value in it, it is made with them;
+ *   transaction or of a value in it, or the units of its scripts, it is made with them;
  * - `false`: never, by whatever selects: the built-in selection, `coinSelection`, the lovelace the
  *   change needs, or collateral.
  */
@@ -59,7 +59,8 @@ export type SelectionContext = {
   readonly reason: "payment" | "change" | "input";
   /**
    * The payer's UTxOs that may be selected and are not yet, in the order of their out refs: not
-   * spent, read or refused, and locked by a key
+   * spent, read or refused, and locked by a key, or by a script and given with the part that spends
+   * them
    */
   readonly candidates: readonly Utxo[];
   /**
@@ -75,8 +76,9 @@ export type SelectionContext = {
   readonly outputs: readonly PartOutput[];
   /**
    * The transaction with these candidates added to what is selected; without an argument, as it
-   * stands. No script is run. Each call assembles and measures a transaction: price a few sets,
-   * not every candidate.
+   * stands. No script is run: a Plutus script that locks a candidate and did not run in a round
+   * before is priced at the units its redeemer states, else at a share of what a transaction may
+   * use. Each call assembles and measures a transaction: price a few sets, not every candidate.
    * @throws TxBuildError INVALID_SELECTION for an out ref that names no candidate
    */
   readonly price: (added?: readonly OutRef[]) => SelectionPrice;
@@ -85,8 +87,9 @@ export type SelectionContext = {
   /** The fee of this round */
   readonly fee: bigint;
   /**
-   * The scripts are not evaluated yet: the fee, and so the need of lovelace, are upper bounds. When
-   * no transaction can be made at them, the build is tried again at lower ones
+   * A script of the transaction with what is selected is not evaluated yet: the fee, and so the
+   * need of lovelace, are estimates, most often far too high. When no transaction can be made at
+   * them, the build is tried again at lower ones
    */
   readonly feeIsEstimate: boolean;
   /** The build's protocol parameters, as a frozen copy */

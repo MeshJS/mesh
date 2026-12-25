@@ -170,7 +170,19 @@ export type InsufficientFundsDetails = {
     /** The payer's UTxOs, with the change of `after` transactions that joins them */
     given: number;
     selectable: number;
+    /** Those a script locks that are not given as the part that spends them */
     scriptLocked: number;
+    /**
+     * Those given so whose native script does not hold in the transaction's validity interval,
+     * whoever signs
+     */
+    timeLocked: number;
+    /**
+     * Those given so whose part reads the script from an output that is not there for the
+     * transaction: one of `after`, or another step of the plan, spends it, or only a later step
+     * makes it
+     */
+    scriptMissing: number;
     excludedByFilter: number;
     readByParts: number;
     /** The payer's UTxOs that a transaction given in `after` spends */
@@ -315,7 +327,9 @@ export type TxPlanErrorCode =
    * holds a signature that is not of its body
    */
   | "INVALID_WITNESS"
-  /** Keys the transaction needs have not signed it */
+  /**
+   * Keys the transaction needs have not signed it, or not enough of those a native script asks for
+   */
   | "MISSING_SIGNATURES"
   /** Nothing to submit the transaction with: neither the call, the builder nor its provider */
   | "MISSING_SUBMITTER"
@@ -435,7 +449,11 @@ export type TxPlanErrorDetails = {
     keyHash?: string;
   };
   NOT_YET_VALID: { waitMs: number };
-  /** Every key whose signature is missing, with the roles it is needed in */
+  /**
+   * Every key whose signature is missing, with the roles it is needed in; none when only a native
+   * script lacks signatures, as which of its keys sign is its choice, or a Byron address its
+   * bootstrap witness
+   */
   MISSING_SIGNATURES: { missing: RequiredKey[] };
   /**
    * `reason` and `status`: what the submitter's error says of the failure, read from its fields

@@ -56,8 +56,9 @@ export type ChangeContext = {
   /** The fee of this round, which `change` is less of already */
   readonly fee: bigint;
   /**
-   * The scripts are not evaluated yet: the fee is an upper bound, and `change` may be less than it
-   * will be. When the answer cannot be made of it, the function is asked again at a lower fee
+   * A script of the transaction is not evaluated yet: the fee is an estimate, most often far too
+   * high, and `change` is less by the difference. When the answer cannot be made of it, the
+   * function is asked again at a lower fee
    */
   readonly feeIsEstimate: boolean;
   /** The build's protocol parameters, as a frozen copy */
@@ -475,7 +476,11 @@ export type PlacedChange = {
   readonly replaced: ReadonlyMap<number, OutputPart>;
   /** Outputs made from the change, after those of the parts */
   readonly created: readonly OutputPart[];
-  /** Of both, those that return change to the payer's change address */
+  /** Of both, those that hold some of the change, wherever they are */
+  readonly holders: readonly OutputPart[];
+  /** Of these, those `changeSelection` put it in itself: it makes, adds to, or sends the rest to */
+  readonly chosen: ReadonlySet<OutputPart>;
+  /** Of these, those that return change to the payer's change address */
   readonly own: readonly OutputPart[];
   /** Of each output made as a wish, its position in `create` and the bytes it takes, in order */
   readonly optional: readonly {
@@ -895,6 +900,7 @@ export const changeMaker = (ctx: {
         { details: { reason: "payerFunds", address: goesTo } },
       );
     const created = slots.filter((part) => part !== undefined);
+    let restIn: readonly OutputPart[];
     if (target >= 0) {
       const part = grown(target, left);
       refuseTooLarge(
@@ -905,12 +911,14 @@ export const changeMaker = (ctx: {
       if (!coversMinCoin(prototypeOf(part), params.coinsPerUtxoSize))
         return { missing: minOf(part) };
       replaced.set(target, part);
+      restIn = [part];
     } else {
       const change = makeChange(left, like, params);
       if (!Array.isArray(change)) return change;
       created.push(...change);
+      restIn = change;
     }
-    const own = [
+    const holders = [
       ...Array.from(replaced)
         .filter(
           ([index, held]) =>
@@ -918,8 +926,13 @@ export const changeMaker = (ctx: {
         )
         .map(([, held]) => held),
       ...created,
-    ].filter((part) => part.output.address === changeAddress);
-    return { replaced, created, own, optional };
+    ];
+    // Without a `rest` stated, the rest goes where it does without `changeSelection`
+    const chosen = new Set(
+      to ? holders : holders.filter((part) => !restIn.includes(part)),
+    );
+    const own = holders.filter((part) => part.output.address === changeAddress);
+    return { replaced, created, holders, chosen, own, optional };
   };
 
   /**
@@ -933,7 +946,14 @@ export const changeMaker = (ctx: {
     if (marked < 0 || ctx.sendAllTo !== undefined) {
       const { outputs: created, needed } = leastChange(assets, usual, params);
       return {
-        placed: { replaced: new Map(), created, own: created, optional: [] },
+        placed: {
+          replaced: new Map(),
+          created,
+          holders: created,
+          chosen: new Set(),
+          own: created,
+          optional: [],
+        },
         needed,
       };
     }
@@ -946,6 +966,8 @@ export const changeMaker = (ctx: {
       placed: {
         replaced: new Map([[marked, filled]]),
         created: [],
+        holders: [filled],
+        chosen: new Set(),
         own: [filled],
         optional: [],
       },

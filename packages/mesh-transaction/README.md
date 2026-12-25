@@ -154,9 +154,12 @@ A build without a payer is `MISSING_PAYER`, and its message names the forms. The
 default payer. A payer of no known form, or an address that is not a payment address of network 0 or
 1 (the CBOR of a signing key file reads as an address of another network), is `INVALID_OPTION`; the
 error tells the shape of what was given, never the text. Without a wallet the other errors are
-`MISSING_SIGNATURES` (nobody to sign), `MISSING_SUBMITTER` (nobody to submit) and
-`MISSING_STORE` for `resume(id)` on a builder without a store. `builder.readPayer(payer)` turns any
-form into a `PayerSnapshot` (bech32 address, `Utxo`s); a snapshot needs no request and no provider.
+`MISSING_SIGNATURES` (nobody to sign), `MISSING_SUBMITTER` (nobody to submit) and `MISSING_STORE`
+for `resume(id)` on a builder without a store. `builder.readPayer(payer)` turns any form into a
+`PayerSnapshot` (bech32 address, `Utxo`s), save a snapshot that holds [the parts that spend its
+UTxOs](#utxos-that-scripts-lock), which is given to a build as it is. A snapshot needs no request
+and no provider, except to find a script that such a part names by out ref and `knownUtxos` does not
+hold.
 
 **Who signs.** The call's `signers` (`sign()` and `run()` of a plan, `built.sign()`),
 else the payer when it has a signing method: a wallet, or a snapshot object that carries one. The
@@ -306,8 +309,11 @@ transaction and answers with a witness set, such as a hardware wallet, implement
 A key signer and a signer of hashes give vkey witnesses only. A key counts as signed by its vkey
 witness alone: a bootstrap witness counts for a Byron address. The bootstrap witness of a Byron
 address comes from a wallet, and neither a `BuiltTx` nor a plan waits for it: a transaction
-sent without it is refused by the ledger. Whether the signatures satisfy a native script is not
-checked either: its keys are asked for, and the script decides.
+sent without it is refused by the ledger. The keys of a native script are asked for, and `missing`
+never lists one that the script alone names, as the script decides which of them sign.
+`built.submit()` leaves it to the ledger whether they do; `plan.run()` sends a step only once they
+satisfy the script, else it is `MISSING_SIGNATURES`, since a step that was sent takes no more of
+them.
 
 ### A browser wallet
 
@@ -352,12 +358,12 @@ that did not sign stays in the step's `missing`, and `run()` throws `MISSING_SIG
 
 **Wallet forms.** A wallet given as the payer comes in one of these forms:
 
-| Wallet form | Examples                                                                                                                                                                                                             | How the builder takes it                                                                                                                                                              |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| CIP-30 api  | `window.cardano.<name>.enable()`; from Mesh's wallet 2.0: `CardanoBrowserWallet`, `CardanoHeadlessWallet` (with a fetcher), `MeshCardano*`, `createCip30Api(wallet)`                                                 | hex address to bech32 (Byron to base58), UTxOs in CBOR to `Utxo`s; `null` and `undefined` from `getUtxos` are no UTxOs; signs with `signTx(tx, true)`                                 |
-| Mesh 1.9    | `MeshWallet`, `BrowserWallet`                                                                                                                                                                                        | its `UTxO` objects to `Utxo`s; a wallet with `signTxWitnesses` (the `MeshWallet` of this release) signs with the keys the transaction needs, any other with `signTx(tx, true, false)` |
-| address     | bech32 or hex                                                                                                                                                                                                        | its UTxOs through the provider, past the cache                                                                                                                                        |
-| snapshot    | `PayerSnapshotInput`: `{ changeAddress, utxos }`, its UTxOs in any form of `UtxoInput`, also a hex address and CBOR UTxOs from CIP-30 (a keyless server; a server with a key filters its own UTxOs with `canSelect`) | as a CIP-30 api, without requests or a provider                                                                                                                                       |
+| Wallet form | Examples                                                                                                                                                                                                                                                                                                   | How the builder takes it                                                                                                                                                              |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CIP-30 api  | `window.cardano.<name>.enable()`; from Mesh's wallet 2.0: `CardanoBrowserWallet`, `CardanoHeadlessWallet` (with a fetcher), `MeshCardano*`, `createCip30Api(wallet)`                                                                                                                                       | hex address to bech32 (Byron to base58), UTxOs in CBOR to `Utxo`s; `null` and `undefined` from `getUtxos` are no UTxOs; signs with `signTx(tx, true)`                                 |
+| Mesh 1.9    | `MeshWallet`, `BrowserWallet`                                                                                                                                                                                                                                                                              | its `UTxO` objects to `Utxo`s; a wallet with `signTxWitnesses` (the `MeshWallet` of this release) signs with the keys the transaction needs, any other with `signTx(tx, true, false)` |
+| address     | bech32 or hex                                                                                                                                                                                                                                                                                              | its UTxOs through the provider, past the cache                                                                                                                                        |
+| snapshot    | `PayerSnapshotInput`: `{ changeAddress, utxos }`, its UTxOs in any form of `UtxoInput`, also a hex address and CBOR UTxOs from CIP-30 (a keyless server; a server with a key filters its own UTxOs with `canSelect`), and [UTxOs that scripts lock](#utxos-that-scripts-lock) as the parts that spend them | as a CIP-30 api, without requests or a provider, save for a script a part names by out ref                                                                                            |
 
 A wallet's UTxOs come from the wallet. A wallet without `getUtxos`, and a `MeshWallet` made without
 a fetcher, are read at their change address through the builder's provider.
@@ -408,7 +414,7 @@ step, `main`. `builder.build(parts)` stays one transaction or an error, with no 
 
 | `TxPlan`                                 |                                                                                                    |
 | ---------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `sign({ signers? })`                     | signs each step that still needs keys, in order, with the call's signers, else the payer           |
+| `sign({ signers? })`                     | signs each step that still lacks signatures, in order, with the call's signers, else the payer     |
 | `addWitnesses(...witnessSets)`           | signatures made elsewhere, as witness sets or full transactions; each goes to the step it verifies |
 | `run(options?)`                          | looks at the chain, then signs, sends and waits for each step in order, until `waitFor`            |
 | `add(steps)`                             | named steps at the end of a `pending` plan, built at once; signs and sends nothing                 |
@@ -420,20 +426,22 @@ step, `main`. `builder.build(parts)` stays one transaction or an error, with no 
 | `fee`, `until`, `replacedBy`             | the fees of all its transactions; the latest end of validity; the id of the plan in its place      |
 | `landed`, `live`, `rest`                 | the steps in a block; those that may still land; what is left, as steps (given built: a `BuiltTx`) |
 
-A step is the `BuiltTxData` of its transaction with `name`, `kind` (`"consolidation"` for a step
-the plan put in itself, `"prebuilt"` for one given built), `status`, `missing` (the keys that
-have not signed it), `signedTx`, `standsOn` (the earlier steps whose outputs it spends, reads or
-puts up as collateral) and `seen` (the block it was last found in). The calls return the plan.
-`signers` and `submitter` are options of a call, not of a plan: give them to `sign()` and
-`run()`, after `resume` too. Options that are not an object, or have a member the call does not
-know, are `INVALID_OPTION`, before anything is asked, written or sent.
+A step is the `BuiltTxData` of its transaction with `name`, `kind` (`"consolidation"` for a step the
+plan put in itself, `"prebuilt"` for one given built), `status`, `missing` (the keys that have not
+signed it; one that a native script alone names is not among them: which of those sign is the
+script's choice, and `signers.nativeScripts` lists the scripts), `signedTx` (once `missing` is
+empty), `standsOn` (the earlier steps whose outputs it spends, reads or puts up as collateral) and
+`seen` (the block it was last found in). The calls return the plan. `signers` and `submitter` are
+options of a call, not of a plan: give them to `sign()` and `run()`, after `resume` too. Options
+that are not an object, or have a member the call does not know, are `INVALID_OPTION`, before
+anything is asked, written or sent.
 
 ### Statuses
 
 | Step       | Meaning                                                                            | The application may conclude                               |
 | ---------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | `built`    | signatures are missing                                                             | it may land once signed                                    |
-| `signed`   | fully signed; this plan has not sent it                                            | it may land                                                |
+| `signed`   | signed by every key it needs (a native script may still ask for more); not sent    | it may land                                                |
 | `sent`     | delivered: accepted, or the outcome is unknown                                     | it may land                                                |
 | `rejected` | the ledger refused it, and no delivery of it can have gone through                 | it may land: the bytes exist, and `run()` sends them again |
 | `included` | found in a block, its scripts valid                                                | it landed, and a rollback can undo it: show progress only  |
@@ -543,11 +551,14 @@ leaves, unless its parts spend an output of that step already. So the ledger kee
 cannot land without step 2. Of several change outputs it spends the one with the most lovelace, one
 that holds a reference script only when there is no other, and never one it reads or puts up. When
 that step leaves no change this one may take (it paid everything out, `canSelect` refuses its
-change, `sendAllTo` sends it elsewhere, or another step spends it), or this one gives its change
-away (an output with `change: true` at another address than the payer's), `builder.plan()` throws
-`INVALID_OPTION` (`steps`): link the step to an output of the step before (reading it will do), or
-make it a plan of its own. `run()` sends a step only when every step before it is in a block.
-Selection takes, of the outputs of earlier steps, their change only.
+change, a Plutus script locks it, a native script locks it that does not hold in this step's
+[validity interval](#time) or is read from an output that is not there for this step, `sendAllTo`
+sends it elsewhere, or another step spends it), or this one gives its change away (an output with
+`change: true` at another address than the payer's), `builder.plan()` throws `INVALID_OPTION`
+(`steps`): link the step to an output of the step before (reading it will do), or make it a plan of
+its own; when the payer's UTxOs are under a time lock, give each of its steps a `validity(...)` part
+that meets it. `run()` sends a step only when every step before it is in a block. Selection takes,
+of the outputs of earlier steps, their change only.
 
 **Another payer.** A step given as `{ parts, payer: treasuryAddress }` is built on that payer's
 UTxOs, its change goes there, and it stands on the step before it of that payer. Its payer does not
@@ -639,6 +650,9 @@ step is built on the change of the last. They are signed, sent and recorded as a
   `consolidate: { maxSteps }` (1 to 31) sets the limit, and `consolidate: false` leaves the step's
   `TX_TOO_LARGE`. The step's `TX_TOO_LARGE` is also thrown when more are needed than the limit
   allows, or one cannot be built.
+- **Script UTxOs.** Those of a native script [given as parts](#utxos-that-scripts-lock) are
+  consolidated too, the step's lower bound with them. Those of a Plutus script are left for the
+  step.
 
 ### A transaction built elsewhere as a step
 
@@ -759,7 +773,7 @@ time:
 | `CONFIRM_TIMEOUT`    | `waitFor` not reached in `timeoutMs`; also while a step past its end of validity may still land, or when a request does not answer in the time left | `run()` again later; it is not "not paid"                               |
 | `REJECTED`           | the ledger refused a step, no delivery of it can have gone through, and every step and transaction of `after` it stands on is found in a block      | `run()` again sends the same bytes; or `stop()`, and wait for `stopped` |
 | `NOT_YET_VALID`      | a step before its lower bound; nothing sent                                                                                                         | `run()` again after `retryAfterMs`                                      |
-| `MISSING_SIGNATURES` | a step whose turn it is lacks keys, and nobody in the call can sign; nothing sent                                                                   | `sign`/`run({ signers })`, or `addWitnesses`                            |
+| `MISSING_SIGNATURES` | a step whose turn it is lacks keys, or signatures its native script asks for, and nobody in the call can sign; nothing sent                         | `sign`/`run({ signers })`, or `addWitnesses`                            |
 | `EXPIRED`            | a step's end of validity and the margin passed and it is not found (`unsent`: never sent)                                                           | the plan does not go on: `replan` pays what is left                     |
 | `SCRIPT_FAILED`      | a step is in a block with a failed script; its collateral is taken                                                                                  | the same, with the parts fixed                                          |
 | `ORPHANED`           | a step stands on a step that will not land                                                                                                          | the same as for that step                                               |
@@ -819,26 +833,30 @@ under it; under a new name a later `replan` without `steps` builds it again, and
 paid twice. One step that pays for two old steps keeps only one of their names, and two steps that
 share the payments of one old step give one of them a new name: either can pay twice in the same
 way. The payer, deadlines and data options are the old plan's unless given; deadlines given are the
-new plan's, also for the steps it holds of the old plan, and carry on. Never
-`builder.plan(plan.rest)`: nothing keeps that plan apart from the old one.
+new plan's, also for the steps it holds of the old plan, and carry on. A step that had a payer of
+its own is paid from the UTxOs at that payer's change address. When that payer's list held
+[parts](#utxos-that-scripts-lock), which no record keeps, it is paid by the payer given to this call
+when that has the same change address, whatever it holds now, else by the one given to
+`builder.plan` or `resume` when that has it and holds parts: give the list with its parts there
+again. Never `builder.plan(plan.rest)`: nothing keeps that plan apart from the old one.
 
-- A final step is never built again; a link to one is filled in with its output. A step that is in a
-  block and not final becomes a step of the new plan: the same transaction under its name, with the
-  witnesses and the block the old plan recorded (`taken: true` in the record). The new plan looks
-  for it, sends its bytes again after a rollback, and is `final` only once it is. A step it builds
-  need not stand on it: one of the same payer spends its change, and one of another payer, or one
-  given built that spends no output of it, is built and recorded at once, so `run()` sends it before
-  that step is `final`. A link may name it, and its name is not given again. It is in the new plan's
-  `landed` at once, and out of it after a rollback until a look finds it again; in `live` while it
-  is out of its block and may still land; never in `rest`; `until` counts its end of validity. Its
-  fee is in both plans' `fee`. The call does not wait for `final`: to have it wait, call once every
-  step in `landed` is `final`. A plan whose every step is final or in a block has nothing left to
-  pay: `replan` of it waits (`CANNOT_OBSERVE`, `unconfirmed`) and is `INVALID_STATE` (`final`) once
-  it is final; to pay more, `plan.add` steps to it while it is `pending`, or make a plan after it
-  (`after`). One that is not takes no step: a stopped one (by `stop()`, a mark, or a look that
-  found an old transaction) sends nothing more, and one that came to `stopped` by its steps once
-  sends no step it never sent; once a rollback leaves a step of it open, the same call makes the
-  plan in its place.
+- A final step is never built again; a link to one of the plan replaced is filled in with its
+  output. A step that is in a block and not final becomes a step of the new plan: the same
+  transaction under its name, with the witnesses and the block the old plan recorded (`taken: true`
+  in the record). The new plan looks for it, sends its bytes again after a rollback, and is `final`
+  only once it is. A step it builds need not stand on it: one of the same payer spends its change,
+  and one of another payer, or one given built that spends no output of it, is built and recorded at
+  once, so `run()` sends it before that step is `final`. A link may name it, and its name is not
+  given again. It is in the new plan's `landed` at once, and out of it after a rollback until a look
+  finds it again; in `live` while it is out of its block and may still land; never in `rest`;
+  `until` counts its end of validity. Its fee is in both plans' `fee`. The call does not wait for
+  `final`: to have it wait, call once every step in `landed` is `final`. A plan whose every step is
+  final or in a block has nothing left to pay: `replan` of it waits (`CANNOT_OBSERVE`,
+  `unconfirmed`) and is `INVALID_STATE` (`final`) once it is final; to pay more, `plan.add` steps to
+  it while it is `pending`, or make a plan after it (`after`). One that is not takes no step: a
+  stopped one (by `stop()`, a mark, or a look that found an old transaction) sends nothing more, and
+  one that came to `stopped` by its steps once sends no step it never sent; once a rollback leaves a
+  step of it open, the same call makes the plan in its place.
 - After a rollback that is not undone (the step's end of validity passed, or another transaction
   took its input) a step built that stands on it cannot land, and one that does not may have landed.
   The new plan shows it: that step `expired`, the steps on it `orphaned`, the others as the chain
@@ -859,16 +877,19 @@ new plan's, also for the steps it holds of the old plan, and carry on. Never
   see the dead ends below.
 - What a new plan cannot hold is waited for, with `CANNOT_OBSERVE` (`unconfirmed`, again after
   `retryAfterMs`): a transaction in a block with a failed script, and one of a plan before the one
-  replaced that a look found in a block, each until it is `final`; a step in a block the search
-  gave no answer for; a step that cannot stand on the step before it of its payer when that step
-  is in a block (the payer's read does not show its change yet, or `canSelect` refuses it), until
-  that step is `final`; and an old transaction that only a step in a block keeps from landing (it
-  spends an input that step spends), beside a step built that does not stand on that step, until
-  that step is `final`: after a rollback it could land beside the step built. Any other old
-  transaction a step built could land beside is `STILL_LIVE`, which is told first.
-- The first step built for a payer spends an input of each old transaction that may still land
-  and stands on no other, dead ones too, when that payer holds one: the ledger lets one of the two
-  land, never both. Without such an input it throws `STILL_LIVE`; the same call passes after
+  replaced that a look found in a block, each until it is `final`; a step in a block the search gave
+  no answer for; a step that cannot stand on the step before it of its payer when that step is in a
+  block (the payer's read does not show its change yet, `canSelect` refuses it, or a native script
+  locks it that does not hold in this step's validity interval or is read from an output that is not
+  there for this step), until that step is `final`; and an old transaction that only a step in a
+  block keeps from landing (it spends an input that step spends), beside a step built that does not
+  stand on that step, until that step is `final`: after a rollback it could land beside the step
+  built. Any other old transaction a step built could land beside is `STILL_LIVE`, which is told
+  first.
+- The first step built for a payer spends an input of each old transaction that may still land and
+  stands on no other, dead ones too, when that payer holds one: the ledger lets one of the two land,
+  never both. Of several it takes one that a key locks, else a native script's, else a Plutus
+  script's. Without such an input it throws `STILL_LIVE`; the same call passes after
   `details.safeAfter`. So open steps of two payers wait until they are dead.
 - An address that lists an output of an old transaction the search does not find refuses the call
   (`CANNOT_OBSERVE`). The addresses an old transaction pays are read once the look calls it
@@ -898,7 +919,9 @@ new plan's, also for the steps it holds of the old plan, and carry on. Never
   consolidation step: `INVALID_OPTION`, `steps`), a step that `failed` its script (`INVALID_OPTION`,
   `steps`: its parts need fixing), a step left whose own end of validity has passed
   (`INVALID_OPTION`, `steps`: built again it could not land; once the margin has passed too and the
-  search answered that it does not find it), or a step given built that spends, reads or puts up an
+  search answered that it does not find it), a step left with a link to one that a transaction of an
+  earlier plan than the one replaced paid (`INVALID_OPTION`, `steps`: give the step with the out ref
+  of the output that landed in its place), or a step given built that spends, reads or puts up an
   output of a step the new plan does not hold as the same transaction (`INVALID_OPTION`, `steps`:
   that output never exists in the new plan), unless `steps` are given; a plan whose every step is in
   a block, which is waited for and then `final`; an old transaction found in a block once and gone,
@@ -986,7 +1009,8 @@ await resumed.run({ submitter: api }); // given in each call: see Payer, signer,
 // By address: UTxOs through the provider; signatures come from the call's signers or addWitnesses
 const byAddress = await builder.plan(pay, { payer: userAddress });
 
-// By snapshot: nothing is read; what a CIP-30 wallet returns can be passed as it is
+// By snapshot: nothing is read; what a CIP-30 wallet returns can be passed as it is, and UTxOs
+// that a script locks as the parts that spend them (see Selection and change)
 const snapshot = {
   changeAddress: await api.getChangeAddress(), // hex
   utxos: (await api.getUtxos()) ?? [], // CBOR
@@ -1607,14 +1631,14 @@ await built.submit(); // MISSING_SIGNATURES, and nothing sent, while a key is mi
 const { slot } = await built.awaitInclusion(); // found in a block: one sighting, which a rollback can undo
 ```
 
-| `BuiltTx`                                        |                                                                                                                                                                                                                                                |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sign({ signers?, partial? })`                   | signs with the call's [signers](#signers), else the payer of the build, each asked for the keys that have not signed yet, and keeps what they give. With `partial: false` a key still missing is `MISSING_SIGNATURES`                          |
-| `addWitnesses(...witnessSets)`                   | adds witness sets, or full transactions from a wallet or another party, each checked against the body                                                                                                                                          |
-| `missing`, `signedTx`, `partialTx`               | the keys that have not signed yet, with their roles; the transaction with every signature, once none is missing; the transaction with the signatures held so far, for a party that signs next in another program (`tx` stays the unsigned one) |
-| `submit({ submitter? })`                         | hands `signedTx` to the call's `submitter`, else the builder's, else the provider: the same bytes every time it is called                                                                                                                      |
-| `awaitInclusion({ timeoutMs?, pollMs? })`        | looks for the transaction until the provider finds it in a block, and returns `{ txHash, slot, block, blockHeight }` as far as the provider gives them                                                                                         |
-| `JSON.stringify(built)`, `builder.restore(json)` | the transaction with its signatures as JSON, and back, in this process or another                                                                                                                                                              |
+| `BuiltTx`                                        |                                                                                                                                                                                                                                                      |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sign({ signers?, partial? })`                   | signs with the call's [signers](#signers), else the payer of the build, each asked for the keys that have not signed yet, and keeps what they give. With `partial: false` a key still missing is `MISSING_SIGNATURES`                                |
+| `addWitnesses(...witnessSets)`                   | adds witness sets, or full transactions from a wallet or another party, each checked against the body                                                                                                                                                |
+| `missing`, `signedTx`, `partialTx`               | the keys that have not signed yet, with their roles; the transaction, once none is missing (a native script may ask for more); the one with the signatures held so far, for a party that signs next in another program (`tx` stays the unsigned one) |
+| `submit({ submitter? })`                         | hands `signedTx` to the call's `submitter`, else the builder's, else the provider: the same bytes every time it is called                                                                                                                            |
+| `awaitInclusion({ timeoutMs?, pollMs? })`        | looks for the transaction until the provider finds it in a block, and returns `{ txHash, slot, block, blockHeight }` as far as the provider gives them                                                                                               |
+| `JSON.stringify(built)`, `builder.restore(json)` | the transaction with its signatures as JSON, and back, in this process or another                                                                                                                                                                    |
 
 `sign()`, `addWitnesses()` and `submit()` return the object, and two calls at once are safe: a
 witness is kept once per key, whoever gives it first. `sign()`, `submit()` and `awaitInclusion()`
@@ -2149,17 +2173,18 @@ built.redeemers; // [{ tag: "SPEND", index, exUnits, data, label: "unlock", part
 - Redeemers given without `exUnits` are evaluated with the builder's evaluator, and the transaction
   is balanced again with the evaluated units until they settle. Units given on a redeemer are
   checked by the evaluator (`EXUNITS_TOO_LOW` when they are short); after `evaluator: null` they are
-  taken as given. A Plutus build whose redeemers have no units yet is balanced first with an upper
-  estimate of the fee, and with lower ones when the payer cannot cover that, or what is selected for
-  it does not fit, so a payer needs no more than with the units stated. When it cannot pay even for
-  scripts that take nothing, the need `INSUFFICIENT_FUNDS` reports is of the upper estimate, and the
-  message says so. A script is run on that transaction, estimated fee included: when one fails
-  there, as a script that bounds the fee may, or takes more than the units stated for it, they are
-  all run once more at the fee without their units, and only what fails there too is
-  `EVALUATION_FAILED` or `EXUNITS_TOO_LOW`. A script keeps the most units it took in a round: when
-  the estimate selected one input more, the fee may be some hundredths of an ada higher than with
-  the units stated, and at the very limits of a transaction the build may be refused for them;
-  stating the units avoids both.
+  taken as given. A Plutus build whose redeemers have no units yet is balanced first with an
+  estimate of the fee, for which they share what a transaction may use, and with lower ones when the
+  payer cannot cover that, or what is selected for it does not fit, so a payer needs no more than
+  with the units stated. When it cannot pay even for scripts that take nothing, the need
+  `INSUFFICIENT_FUNDS` reports is of the first estimate, and the message says so. A script is run on
+  that transaction, estimated fee included: when one fails there, as a script that bounds the fee
+  may, or takes more than the units stated for it, they are all run once more at the fee without
+  their units, and only what fails there too is `EVALUATION_FAILED` or `EXUNITS_TOO_LOW`. A script
+  keeps the most units it took in a round: when the estimate selected one input more, the fee may be
+  some hundredths of an ada higher than with the units stated, and at the very limits of a
+  transaction the build may be refused for them, or take what `canSelect` answered `"last"` for or
+  rewards marked `when: "needed"`; stating the units avoids this.
 - Script `code` is taken flat or in one or two CBOR wrappings (a blueprint's `compiledCode` as it
   is), and `builder.scriptAddress(script)` gives the same address the parts check against. It is
   written in two wrappings, each in its shortest form, the one the ledger hashes: the hash and the
@@ -2217,8 +2242,9 @@ built.redeemers; // [{ tag: "SPEND", index, exUnits, data, label: "unlock", part
   [`collateralSelection`](#which-to-put-up-as-collateral), or the `collateral` parts given (topped
   up from the payer's UTxOs when they do not cover it, unless `topUpCollateral: false`), with what
   exceeds `collateralPercent` of the fee returned to the payer's change address (or the
-  `collateralReturn` part's address); with `collateralReturn: false`, lovelace-only inputs forfeited
-  whole, with neither return nor total. Every Plutus transaction carries collateral inputs.
+  `collateralReturn` part's address; to that of the first collateral input when a script locks the
+  change address); with `collateralReturn: false`, lovelace-only inputs forfeited whole, with
+  neither return nor total. Every Plutus transaction carries collateral inputs.
 - The datum of a spent script output is worked out from the output: inline, none (Plutus V3), or
   pass `datum: { data }` for an output holding a datum hash, whose data goes into the witness set.
   `{ data }` may be given for an output that holds its datum inline too, as a check: the data must
@@ -2514,14 +2540,16 @@ const built = await builder.build(parts, {
 ```
 
 `canSelect` is asked once for each use about each UTxO that could be selected: for `"payment"`, and
-for `"collateral"` when the transaction puts some up. It answers `true`, `false`, or `"last"`. The
-build is tried without the UTxOs it answers `"last"` for. When the others lack the funds, it is made
-with them, taken after the others. When that is refused, say for the `fee` you give, or when the
-transaction or a value in it is too large, or `collateralSelection` still puts up nothing, or more
-than a transaction takes, it is made with them taken as any other: a large one kept for last may
-take the place of many small ones. They are put up as collateral when the others cannot cover it, or
-make the transaction too large. When it cannot be made with them either, for want of collateral, a
-CIP-30 wallet's `getCollateral` is asked. A promise or another text is `INVALID_OPTION`.
+for `"collateral"` when the transaction may put some up. It answers `true`, `false`, or `"last"`.
+The build is tried without the UTxOs it answers `"last"` for. When the others lack the funds, it is
+made with them, taken after the others. When that is refused, say for the `fee` you give, or when
+the transaction or a value in it is too large, or the [Plutus scripts](#utxos-that-scripts-lock) of
+what was selected take more than a transaction may, or `collateralSelection` still puts up nothing,
+or more than a transaction takes, it is made with them taken as any other: a large one kept for last
+may take the place of many small ones. They are put up as collateral when the others cannot cover
+it, or make the transaction too large. When it cannot be made with them either, for want of
+collateral, a CIP-30 wallet's `getCollateral` is asked. A promise or another text is
+`INVALID_OPTION`.
 
 ### Which of them to take
 
@@ -2566,7 +2594,7 @@ const builder = new TxBuilder({
 | `inputs`, `outputs`      | what the parts spend, and the outputs they make                                                                                                                                                                                             |
 | `price(added?)`          | the transaction with these candidates added, by the builder's own rules: `{ enough, fits, need, change, fee, size }`                                                                                                                        |
 | `round`, `fee`, `params` | the round of balancing, its fee, and a frozen copy of the protocol parameters                                                                                                                                                               |
-| `feeIsEstimate`          | the scripts are not evaluated yet: the fee is an upper bound, and lower ones are tried when no transaction can be made at it                                                                                                                |
+| `feeIsEstimate`          | a script of the transaction with `selected` is not evaluated yet: the fee is an estimate, most often far too high, and lower ones are tried when no transaction can be made at it                                                           |
 
 It returns the candidates to add. More than the need is fine, less is asked for again, and none is
 `INSUFFICIENT_FUNDS`. It is called any number of times and must be synchronous; keep no state in it.
@@ -2628,17 +2656,106 @@ withdrawal.pubKey({ rewardAddress, amount: "all", when: "needed" });
 
 A transaction has such a withdrawal only when it cannot be made without it: the payer's UTxOs lack
 the funds, or as many as it takes do not fit, or they leave `collateralSelection` nothing to put up,
-or only too many. Several are tried in the order of the parts, each added to those before it, so
-give the largest first; and all of them before the UTxOs `canSelect` answers `"last"` for. When they
-are not enough, or what they make is refused for the `fee` you give or your `changeSelection`, those
-UTxOs are tried without them, and then with them. As collateral such UTxOs are put up first. An
-empty account is left out, and so is one that an earlier step of the plan, a transaction of `after`
-or a later step given built withdraws from: the ledger lets an account be withdrawn from whole
-alone. The rewards come back to the payer with the change, so none are withdrawn while an output
-with `change: true` is at another address; for a `rest` of `changeSelection` that goes elsewhere
-they count as inputs of the payer (`payerFunds`). Only a key's withdrawal has `when`: one of a
-script runs it, so it is not left out. The ledger lets a key withdraw only once its vote is
-delegated (`certificate.voteDelegation`), which the builder does not check.
+or only too many, or the [Plutus scripts](#utxos-that-scripts-lock) that lock them take more units
+than a transaction may use, or collateral that the payer lacks. Several are tried in the order of
+the parts, each added to those before it, so give the largest first; and all of them before the
+UTxOs `canSelect` answers `"last"` for. When they are not enough, or what they make is refused for
+the `fee` you give or your `changeSelection`, those UTxOs are tried without them, and then with
+them. As collateral such UTxOs are put up first. An empty account is left out, and so is one that an
+earlier step of the plan, a transaction of `after` or a later step given built withdraws from: the
+ledger lets an account be withdrawn from whole alone. The rewards come back to the payer with the
+change, so none are withdrawn while an output with `change: true` is at another address; for a
+`rest` of `changeSelection` that goes elsewhere they count as inputs of the payer (`payerFunds`).
+Only a key's withdrawal has `when`: one of a script runs it, so it is not left out. The ledger lets
+a key withdraw only once its vote is delegated (`certificate.voteDelegation`), which the builder
+does not check.
+
+### UTxOs that scripts lock
+
+```ts
+const vault = await builder.readPayer(vaultAddress);
+const built = await builder.build(
+  output({ address: shop, value: { lovelace: 8_000_000n } }),
+  {
+    payer: {
+      changeAddress: vaultAddress,
+      utxos: vault.utxos.map((utxo) =>
+        spend.native({ utxo, script: vaultScript }),
+      ),
+    },
+  },
+);
+await built.sign({ signers: [alice, bob] }); // a multisig pays by itself, its fee too
+```
+
+The builder selects the UTxOs a key locks: a signature spends them. One that a script locks is
+selected as well when the payer's `utxos` hold, in its place, the part that spends it, with all such
+a part takes. Given as a UTxO alone it is left out, also beside parts for others of the same script,
+and `INSUFFICIENT_FUNDS` counts it (`pool.scriptLocked`). UTxOs of several kinds go into one list:
+
+```ts
+const own = await builder.readPayer(wallet);
+const savings = await builder.readPayer(savingsAddress); // a script of yours
+const payer = {
+  changeAddress: own.changeAddress,
+  utxos: [
+    ...own.utxos,
+    ...savings.utxos.map((utxo) =>
+      spend.plutus({ utxo, script: savingsScript, redeemer }),
+    ),
+  ],
+};
+const built = await builder.build(parts, { payer });
+await built.sign({ signers: wallet }); // a list of UTxOs signs nothing by itself
+```
+
+- **What is taken first.** The built-in selection takes what keys lock, then what native scripts do,
+  then what Plutus scripts do; one that holds a reference script comes after all of these.
+  `coinSelection` gets them all as candidates, and its `price` counts the signatures and the script
+  each of them adds.
+- **Time locks.** A native script that does not hold in the validity interval of the transaction,
+  whoever signs, is left out and counted (`pool.timeLocked`). For the ledger `after` holds only
+  where the transaction states a lower bound, and `before` only where it states an end: give it a
+  [`validity(...)`](#time) part. In a plan each step of such a payer takes one: a step spends the
+  change of the one before it, which the same script locks ([Order](#links-and-order)).
+- **Scripts that run.** A Plutus script runs, and takes collateral, only when a UTxO it locks is
+  selected; it is evaluated then, and the transaction is balanced again. Until then an estimate
+  stands for the units its redeemer does not state: an even share of what a transaction may use,
+  among the scripts of the parts and of the UTxOs that may be selected. What such an estimate alone
+  calls for is not kept: no withdrawal with `when: "needed"` is made for it, and no UTxO taken that
+  `canSelect` answered `"last"` for.
+- **Collateral.** The ledger takes it only from UTxOs of keys, so `canSelect` is asked about these
+  for `"payment"` alone. A payer with nothing but a Plutus script's UTxOs needs a `collateral(...)`
+  part. When a script locks `changeAddress`, what exceeds the collateral goes back to the address of
+  the first collateral input, unless a `collateralReturn(...)` part says where.
+- **Reference scripts.** A UTxO that holds a script one of the parts reads is not selected; where
+  that part is left out for its time lock, it is, after the others. A script named by the out ref of
+  its holder is looked up in `knownUtxos`, then through the provider. A part that reads its script
+  from an output that is not there for the transaction is left out, and counted
+  (`pool.scriptMissing`): one given in `after`, or another step of the plan, spends that output, or
+  only a later step makes it.
+- **Change** goes to `changeAddress`, all of it, also what is left of a UTxO that a script locks:
+  one list is one purse, so it holds the UTxOs of one owner, or the change is
+  [divided](#dividing-the-change). Where that address is a script's, give the change a datum when
+  the script reads one, with an output that has `change: true`. A Plutus V1 or V2 script can never
+  spend an output without a datum, nor a V1 script one with an inline datum: it reads a datum by its
+  hash alone, `{ type: "hash", data }`. So such change is `INVALID_OPTION` at the address of such a
+  script, there or wherever else it is sent, when a part of the payer's or of the transaction names
+  the script; an address alone does not tell the version. Where that part reads the script from an
+  output that is gone, that output in `knownUtxos` tells the version, or another with the script:
+  one in the payer's list (in a plan, in that of any step), one that a part holds in full or makes,
+  or one of `knownUtxos` that a part of the same transaction names. Else the part itself tells it:
+  `version`. One that nothing tells is taken for V2. In a plan, and with `after`, the change at a
+  native script's address is spent as the other UTxOs of that script are. A redeemer and a datum are
+  for one UTxO alone, so the change of a Plutus script is spent only by a part: in a plan, one that
+  [links](#links-and-order) to it.
+- **One part for one UTxO, in full.** A part that names its UTxO by out ref or by a link to a step,
+  and a second one for the same UTxO, are `INVALID_OPTION` (`payer`). `utxosAfter` and `readPayer`
+  give UTxOs back: make parts of them again.
+
+A plan takes such a payer too, and keeps none of its parts in its record: give the payer again to
+`resume`, and to `replan` when it is read anew. Its `run({ signers })` asks for the keys of each
+step's scripts, and sends no step before they satisfy them.
 
 ### All the change into one output
 
@@ -2652,7 +2769,9 @@ divide it with `changeSelection` when it may not. At the payer's change address 
 change, and is reported in `built.change`. At another address it takes only what the inputs named by
 the parts leave: no UTxO of the payer is selected for payment, no withdrawal with `when: "needed"`
 is made, the fee is paid from the named inputs, and what they lack is `INSUFFICIENT_FUNDS`. So a
-script's output pays its own fee.
+script's output pays its own fee. Give it the datum the script reads: a Plutus V1 or V2 script can
+never spend an output without one, and a V1 script none with an inline datum, only with its hash
+(`{ type: "hash", data }`).
 
 The datum of such an output may be a function of what the output holds in the end:
 
@@ -2704,9 +2823,9 @@ To give all of the change a datum or another address, use `rest`, as in `rest: {
 change is less than an output must hold, more inputs are selected for it, while a
 `create: [{ value: change, datum }]` is refused.
 
-Before the scripts of a transaction are evaluated its fee is an estimate, often ten times the fee in
-the end, and `change` is less by the difference (`feeIsEstimate`). An answer that cannot be made of
-that is asked for again at a lower fee.
+While a script of the transaction is not evaluated its fee is an estimate, often ten times the fee
+in the end, and `change` is less by the difference (`feeIsEstimate`). An answer that cannot be made
+of that is asked for again at a lower fee.
 
 When the rest goes to another address than the payer's change address and inputs of the payer were
 selected, or rewards withdrawn because they were needed, their surplus would leave the payer: that
@@ -2786,7 +2905,7 @@ for no time, where on a known network it keeps them until the epoch ends.
 | `builder.build(parts, {...})` |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `payer`                       | who pays and gets the change: a wallet, an address or a snapshot; without it `MISSING_PAYER`                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `canSelect`                   | which of the payer's UTxOs may be selected: `(utxo, use)`, `use` being `"payment"` or `"collateral"`, answers `true`, `false`, or `"last"` for a UTxO to take only when the transaction cannot be made without it; UTxOs the parts read and script-locked UTxOs are never selected; see [Selection and change](#selection-and-change)                                                                                                                                                                                                   |
+| `canSelect`                   | which of the payer's UTxOs may be selected: `(utxo, use)`, `use` being `"payment"` or `"collateral"`, answers `true`, `false`, or `"last"` for a UTxO to take only when the transaction cannot be made without it; UTxOs the parts read are never selected, nor is one [that a script locks](#utxos-that-scripts-lock) unless the payer gives the part that spends it; see [Selection and change](#selection-and-change)                                                                                                                |
 | `coinSelection`               | chooses the inputs in place of the built-in selection (each token from its largest holders, then lovelace): a function `({ need, candidates, price, ... })`, or a strategy `{ name, options?, selectInputs }`; it returns out refs (the candidates themselves will do), and every one must name a candidate (`INVALID_SELECTION`); an entry without a string `txHash` and a number `outputIndex`, a Mesh `UTxO` among them, is `INVALID_OPTION`; `null`: the built-in selection, whatever the builder's own is                          |
 | `collateralSelection`         | chooses the collateral of a transaction that runs a Plutus script, or what given collateral lacks, in place of the built-in rule: a function `({ need, candidates, inputs })`, or a strategy `{ name, options?, selectCollateral }`; it returns out refs of candidates, or `null` for the built-in rule; `null` in its place: the built-in rule, whatever the builder's own is                                                                                                                                                          |
 | `changeSelection`             | divides the change: a function `({ change, ... })`, or a strategy `{ name, options?, selectChange }`, returning `{ add?, create?, rest? }`; not with `sendAllTo`; `null`: the built-in rule, whatever the builder's own is                                                                                                                                                                                                                                                                                                              |
@@ -2860,7 +2979,7 @@ message of a plan's `TxPlanError` says.
 | `EXUNITS_TOO_LOW`          | `TxBuildError` | a script needs more execution units than its redeemer states                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `{ needed, given }`                                                                                                           | no                                                                           |
 | `EXUNITS_EXCEEDED`         | `TxBuildError` | the scripts need more execution units than a transaction may use                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | `{ mem, steps }`                                                                                                              | no                                                                           |
 | `EVALUATION_NOT_CONVERGED` | `TxBuildError` | execution units did not settle within the evaluation rounds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | none                                                                                                                          | no                                                                           |
-| `INSUFFICIENT_FUNDS`       | `TxBuildError` | the payer's UTxOs cannot pay                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `{ unit, missing, required, available, reason, feeEstimate?, changeMinimum?, pool }`                                          | no                                                                           |
+| `INSUFFICIENT_FUNDS`       | `TxBuildError` | the payer's UTxOs cannot pay; `pool` counts them, and by its first reason each that could not be selected: `scriptLocked` (a script locks it, and the payer gives no part that spends it), `timeLocked` (its native script does not hold in the validity interval), `scriptMissing` (its script stands in an output that is not there), `readByParts`, `excludedByFilter` (`canSelect`), `spentByAfter`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `{ unit, missing, required, available, reason, feeEstimate?, changeMinimum?, pool }`                                          | no                                                                           |
 | `INSUFFICIENT_COLLATERAL`  | `TxBuildError` | no collateral, or not enough, can be put up, given inputs and what can be added to them counted; given inputs that do not cover it with `topUpCollateral: false`; `collateralSelection` put up nothing; with `collateralReturn: false`, UTxOs holding tokens are not counted; also a wallet's `getCollateral` that failed (the `cause`) or whose answer cannot be read, two entries that name one output and differ among them or with the payer's UTxOs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | `{ required, available }`                                                                                                     | no                                                                           |
 | `OUTPUT_BELOW_MIN_COIN`    | `TxBuildError` | an output holds less lovelace than the ledger requires                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `{ coin, minCoin }`                                                                                                           | no                                                                           |
 | `VALUE_TOO_LARGE`          | `TxBuildError` | an output's value is larger than `maxValSize`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `{ size, maxValSize }`                                                                                                        | no                                                                           |
@@ -2883,7 +3002,7 @@ message of a plan's `TxPlanError` says.
 | `SIGN_DECLINED`            | `TxPlanError`  | the signer declined (CIP-30 UserDeclined, or a signer that throws `SIGN_DECLINED`); what earlier signers in the same call gave is kept, and nothing else changed; asking again is the application's choice                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | none                                                                                                                          | no                                                                           |
 | `SIGNER_FAILED`            | `TxPlanError`  | the signer failed, timed out at the step's end of validity, or changed accounts, or answered with a signature that does not verify or a witness that is not of this body; also a signing method that throws when read or is gone when asked (no `cause`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | `{ reason: "error" \| "timeout" \| "accountChanged", walletCode? }`                                                           | no                                                                           |
 | `INVALID_WITNESS`          | `TxPlanError`  | a witness that cannot be decoded, or is not of this body (of a plan: of no step's body); from `fromCbor`, a transaction that holds a signature that is not of its body (`argument` 0)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `{ reason: "undecodable" \| "wrongBody", argument, keyHash? }`                                                                | no                                                                           |
-| `MISSING_SIGNATURES`       | `TxPlanError`  | nobody can sign (no signers named, no payer that signs), or keys are still missing before a delivery, or from `built.sign({ partial: false })` and `built.submit()`; nothing sent                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | `{ missing: RequiredKey[] }`, each `{ keyHash, roles }`                                                                       | no                                                                           |
+| `MISSING_SIGNATURES`       | `TxPlanError`  | nobody can sign (no signers named, no payer that signs), or keys are still missing before a delivery, or from `built.sign({ partial: false })` and `built.submit()`; from a plan also when a native script of the step asks for more signatures than it has, or the witness of a Byron address, and `missing` may be empty then; nothing sent                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `{ missing: RequiredKey[] }`, each `{ keyHash, roles }`                                                                       | no                                                                           |
 | `MISSING_SUBMITTER`        | `TxPlanError`  | no submitter: none in the call, the builder or the provider; nothing sent                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | none                                                                                                                          | no                                                                           |
 | `NOT_YET_VALID`            | `TxPlanError`  | a step's lower bound is ahead of the tip; nothing sent                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `{ waitMs }`                                                                                                                  | yes, `retryAfterMs` = `waitMs`                                               |
 | `SUBMIT_FAILED`            | `TxPlanError`  | the outcome of a delivery is unknown, whatever its `reason` (see [A failed submission](#payer-signer-submitter)); the same bytes are safe to send again; also from `submit()` of a transaction                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `{ reason, status?, walletCode? }`                                                                                            | yes                                                                          |
@@ -3105,6 +3224,9 @@ signatures are kept and behave the same or very close, though the final CBOR may
   work. No builder calls the two methods: `MeshTxBuilder` turns its body into parts, and `TxBuilder`
   serializes the `TransactionPrototype` it assembles (`serializeTxPrototype`). `TxParser` and
   `TxTester` still work on a body and are not deprecated.
+- Change left at the address of a Plutus V1 or V2 script that the transaction runs is
+  `INVALID_OPTION`: it would have no datum there, and such a script could never spend it. Give
+  `changeAddress` a key's address.
 - Where the old code silently returned a transaction the ledger refuses, it now throws the new
   builder's error: an output below the minimum lovelace (`OUTPUT_BELOW_MIN_COIN`), a fee below the
   minimum (`FEE_TOO_LOW`), an address of another network (`NETWORK_MISMATCH`), a datum that does

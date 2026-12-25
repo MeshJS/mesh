@@ -999,6 +999,10 @@ describe("readPlan", () => {
         /steps\[0\]\.given\.options\.fee is "1\.5", not a decimal integer/,
       ],
       [
+        (json) => (json.steps[0].given.payerParts = false),
+        /steps\[0\]\.given\.payerParts is false, not true/,
+      ],
+      [
         (json) => (json.options.topUpCollateral = "false"),
         /options\.topUpCollateral is "false", not true or false/,
       ],

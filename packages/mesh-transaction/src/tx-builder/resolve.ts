@@ -283,13 +283,16 @@ const fetchMissing = async (
   }
 };
 
-const lookup = (ctx: ResolveContext, input: TransactionInputPrototype) =>
+/** What a part that names outputs is filled in from: the outputs known by then */
+type LookupContext = Pick<ResolveContext, "known" | "unread">;
+
+const lookup = (ctx: LookupContext, input: TransactionInputPrototype) =>
   ctx.known.get(outRefString(input))!;
 
 const resolveScript = <T extends NativeScriptSource | PlutusScriptSource>(
   part: TxPart,
   source: T,
-  ctx: ResolveContext,
+  ctx: LookupContext,
 ): T => {
   if (source.type !== "reference") return source;
   if (!source.utxo && ctx.unread?.has(outRefString(source.input)))
@@ -341,7 +344,7 @@ const depositOf = (
   return BigInt(value).toString();
 };
 
-const resolveSpend = (part: SpendPart, ctx: ResolveContext): SpendPart => {
+const resolveSpend = (part: SpendPart, ctx: LookupContext): SpendPart => {
   const utxo = part.utxo ?? lookup(ctx, part.input);
   const partCtx = ctxOf(part);
   const { witness } = part;
@@ -570,6 +573,33 @@ const fetchRewardBalances = async (
     }),
   );
   return balances;
+};
+
+/** Whether a part spends by a native script it names by out ref alone, not looked up yet */
+const lacksNativeScript = ({ witness }: SpendPart) =>
+  witness.type === "native" &&
+  witness.script.type === "reference" &&
+  witness.script.utxo === undefined;
+
+/**
+ * Parts that spend, with the native scripts they name by out ref looked up as `resolveParts` does:
+ * whether such a script holds in a validity interval is told by the script alone. The very list
+ * given when it lacks none
+ * @param known Makes the UTxOs known without a request, by out ref; not called when none is lacking
+ * @throws TxBuildError as `resolveParts`
+ */
+export const withNativeScripts = async (
+  spends: readonly SpendPart[],
+  provider: IFetcher | undefined,
+  known: () => Map<string, Utxo>,
+): Promise<readonly SpendPart[]> => {
+  const lacking = spends.filter(lacksNativeScript);
+  if (lacking.length === 0) return spends;
+  const ctx = { known: known(), ...(provider && { provider }) };
+  await fetchMissing(lacking, ctx);
+  return spends.map((part) =>
+    lacksNativeScript(part) ? freeze(resolveSpend(part, ctx)) : part,
+  );
 };
 
 /**

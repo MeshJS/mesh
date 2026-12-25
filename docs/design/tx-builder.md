@@ -189,10 +189,17 @@ under [Builder options][r-builder-options] and [Build options][r-build-options].
 ### The payer
 
 A payer is a wallet (a CIP-30 api, or a Mesh wallet), an address, or a snapshot
-`{ changeAddress, utxos }`. A build reads it once, concurrently with its lookups; an address's
-UTxOs come through the provider, past the cache, and a snapshot needs no request.
-`readPayer(payer)` turns any form into a snapshot, for many builds on one read. See
-[Payer, signer, submitter][r-payer].
+`{ changeAddress, utxos }`. A build reads it once, concurrently with its lookups; an address's UTxOs
+come through the provider, past the cache, and a snapshot needs no request, save to find a script
+that its parts name by out ref. `readPayer(payer)` turns any form into a snapshot, for many builds
+on one read, but a snapshot that holds such parts, which is given to a build as it is. See [Payer,
+signer, submitter][r-payer].
+
+A snapshot's `utxos` may hold, in place of a UTxO that a script locks, the part that spends it:
+`spend.native({ utxo, script })` or `spend.plutus({ utxo, script, redeemer })`. Such a part says all
+a transaction takes to spend the UTxO, in words the builder has already, so a multisig or a treasury
+pays as a wallet does and nothing new is to be learnt. Without its part the builder cannot spend the
+UTxO, and leaves it out.
 
 ### UTxOs
 
@@ -305,15 +312,19 @@ Deposits: stake registration (`keyDeposit` for the legacy certificate), pool reg
 registration-and-delegation certificates, proposals. Refunds: stake deregistration (`keyDeposit`
 for the legacy certificate), DRep deregistration.
 
-Inputs are selected from the payer's key-locked UTxOs that no part spends, reads or names as
-collateral, that `canSelect` lets through, and that no transaction of `after` spends, plus the
-change of those transactions at this build's change address. Each round, starting from a zero fee
-(or the given `fee`):
+Inputs are selected from the payer's UTxOs that a key locks, and those of scripts it gives as the
+parts that spend them (a native script only where it holds in the transaction's validity interval,
+and none whose script stands in an output that `after` or another step of the plan spends, or only a
+later step makes), that no part spends or reads, that `canSelect` lets through, and that no
+transaction of `after` spends, plus the change of those transactions at this build's change address.
+Each round, starting from a zero fee (or the given `fee`):
 
 1. Whatever `consumed − produced − fee` is short of is selected: by `coinSelection` when given,
    else each token from the UTxOs holding most of it, then lovelace from the largest UTxOs, plain
-   ones (no tokens, no reference script) first. With `sendAllTo` every selectable UTxO is spent
-   from the start. A transaction always spends at least one input.
+   ones (no tokens, no reference script) first. For both, those that keys lock come before those of
+   native scripts, those of Plutus scripts after them, and one that holds a reference script last.
+   With `sendAllTo` every selectable UTxO is spent from the start. A transaction always spends at
+   least one input.
 2. The rest is change. `changeSelection` first sets parts of it apart: added to outputs of the
    parts, or in outputs of their own. What is left goes where it says, else into the output with
    `change: true`, else to the payer's change address (or `sendAllTo`): one output, or several when
@@ -321,29 +332,35 @@ change of those transactions at this build's change address. Each round, startin
    more lovelace is selected. Outputs made as a wish are left out instead, also when the transaction
    has no room for them. A wish may have raised the fee of a round it is then left out of: whatever
    such a round lacks or refuses, it is made again from the fee before the first wish, without any.
+   Wherever change goes, it is refused at the address of a Plutus V1 or V2 script that a part names
+   when nothing could ever spend it there: without a datum, or at a V1 script's with an inline one
+   (`INVALID_OPTION`). The version of a script read from an output that is not there is told by that
+   output when it is known, or by another read for the transaction with the script in it, one in a
+   payer's list or that a part holds, makes or names, as its hash is that of its version too; else by
+   the part. One that nothing tells is taken for V2.
 3. When a Plutus script runs, or collateral parts are given, collateral covering `collateralPercent`
    of the fee is put up — the collateral parts, else what `collateralSelection` answers for the
    inputs the round has, else the smallest ada-only UTxO without a reference script that leaves a
    return worth making, else the smallest that covers it, both times one whose signer signs anyway
    first, else the largest UTxOs up to `maxCollateralInputs`, else the smallest UTxO holding tokens
    or a reference script alone, else a CIP-30 payer's `getCollateral` — with the rest returned to
-   the collateral return part's address or the change address. Collateral parts that do not cover it
-   are topped up by the same choice, made with them counted and after them, within
-   `maxCollateralInputs` in all (more parts than that are `INVALID_COLLATERAL`) and never with a
-   given UTxO again; `topUpCollateral: false` puts
-   them up as given (`INSUFFICIENT_COLLATERAL` when they fall short), as the old `MeshTxBuilder`
-   does. A return too small to be an output is dropped and the whole collateral forfeited
-   (`COLLATERAL_FORFEITED`), unless the total was given. `collateralReturn: false` sets neither a
-   return nor a total: the inputs are forfeited whole (`COLLATERAL_FORFEITED`) and must hold
-   lovelace alone, so a given one holding a token is `INVALID_COLLATERAL`, a `collateralReturn` part
-   `INVALID_OPTION`, and the choice and the top-up take lovelace-only UTxOs (also of
-   `getCollateral`'s answer) at the least cost: the lovelace at stake plus, for each input after the
-   first, the fee of one more input with its key witness (140 bytes at `minFeeA`), so that several
-   inputs are taken over one only when they spare more than they cost. The search is exact for sets
-   of one, two and three (pairs and triples among the 64 largest UTxOs below what is missing), ties
-   go to fewer inputs, then to the smaller out refs; never more than `maxCollateralInputs`, and
-   beyond three only the largest ones. Those holding a reference script come only when the others
-   cannot cover.
+   the collateral return part's address, else to the change address, or to that of the first of the
+   inputs when a script locks the change address. Collateral parts that do not cover it are topped
+   up by the same choice, made with them counted and after them, within `maxCollateralInputs` in all
+   (more parts than that are `INVALID_COLLATERAL`) and never with a given UTxO again;
+   `topUpCollateral: false` puts them up as given (`INSUFFICIENT_COLLATERAL` when they fall short),
+   as the old `MeshTxBuilder` does. A return too small to be an output is dropped and the whole
+   collateral forfeited (`COLLATERAL_FORFEITED`), unless the total was given.
+   `collateralReturn: false` sets neither a return nor a total: the inputs are forfeited whole
+   (`COLLATERAL_FORFEITED`) and must hold lovelace alone, so a given one holding a token is
+   `INVALID_COLLATERAL`, a `collateralReturn` part `INVALID_OPTION`, and the choice and the top-up
+   take lovelace-only UTxOs (also of `getCollateral`'s answer) at the least cost: the lovelace at
+   stake plus, for each input after the first, the fee of one more input with its key witness (140
+   bytes at `minFeeA`), so that several inputs are taken over one only when they spare more than
+   they cost. The search is exact for sets of one, two and three (pairs and triples among the 64
+   largest UTxOs below what is missing), ties go to fewer inputs, then to the smaller out refs;
+   never more than `maxCollateralInputs`, and beyond three only the largest ones. Those holding a
+   reference script come only when the others cannot cover.
 4. The transaction is assembled with placeholder witnesses as large as the real ones (a key
    witness per key the parts require — payment keys of spent and collateral inputs, key guards,
    key withdrawals, certificates and voters, every key a native script names — and a bootstrap
@@ -362,17 +379,19 @@ answer kept from paying. Up to five answers are tried so, one after another. It 
 this order: for the more that the inputs taken in place of those kept call for; without the UTxOs of
 its answers before; without one UTxO of such an answer of several, as the others may do; last, for
 more without what it was asked without, and without one UTxO of any other answer. A try is passed
-over for what other inputs may do without: a lack of funds or of collateral, the size, or what the
-application gives, a `fee` too low for it or what becomes of its change. When none does, the rounds
-have ended in the error of the first try. A sweep spends every UTxO, so nothing is kept.
+over for what other inputs may do without: a lack of funds or of collateral, the size, the units its
+scripts take, or what the application gives, a `fee` too low for it or what becomes of its change.
+When none does, the rounds have ended in the error of the first try. A sweep spends every UTxO, so
+nothing is kept.
 
 What a transaction is to have only when it needs it is left out of all this at first: the
 withdrawals with `when: "needed"`, and the UTxOs `canSelect` answers `"last"` for. When the rounds
-end in a lack of funds, in a transaction that is too large with inputs selected, or in a
+end in a lack of funds, in a transaction that is too large with inputs selected, in Plutus scripts
+of inputs selected that take more units than it may use or collateral nobody can put up, or in a
 `collateralSelection` that puts up nothing or more than a transaction takes, they start again with
 one more of those withdrawals, in the order of the parts, those of empty accounts passed over. With
 all of them tried, they start again without them and with those UTxOs: taken after the others for a
-lack of funds; as any other when that is refused too, for the size, or when `collateralSelection`
+lack of funds; as any other when that is refused too, for the rest, or when `collateralSelection`
 still does not do, since a large one kept for last may take the place of many small ones. When the
 rounds end in collateral the payer cannot cover, in too many put up or in a transaction that is too
 large, those UTxOs join what may be put up first of all, and leave it again once more is let in to
@@ -382,12 +401,12 @@ What to let in next follows from all the tries so far. One with something let in
 what the application gives, a `fee` too low for it or what becomes of its change: that ends nothing,
 and the rounds go on for what the tries before it lacked. When no try does, the first size error
 that a plan mends with fewer inputs stands, and only when there is none that of a try with an answer
-of `collateralSelection` kept from paying; else the first other size error; else the first refusal
-of what the application gives by a try that did not lack collateral, one with such an answer kept,
-or one refused for the fee or for what a redeemer asks for, which come once the collateral is put
-up; else the first lack of collateral with the UTxOs to take last let in for it; else the last
-error. A redeemer that asks for the very UTxO kept from paying is no refusal of its own: it is spent
-once there is other collateral.
+of `collateralSelection` kept from paying; else the first other error of size or units; else the
+first refusal of what the application gives by a try that did not lack collateral, one with such an
+answer kept, or one refused for the fee or for what a redeemer asks for, which come once the
+collateral is put up; else the first lack of collateral with the UTxOs to take last let in for it;
+else the last error. A redeemer that asks for the very UTxO kept from paying is no refusal of its
+own: it is spent once there is other collateral.
 
 When no try does and one lacked collateral, a CIP-30 payer's `getCollateral` is asked, once a build.
 The rounds are priced without collateral first, but for the inputs the parts give: what they are
@@ -422,9 +441,9 @@ Redeemers without execution units are first priced at an even share of `maxTxExM
 under-provisions. When so high a fee leaves a round short of lovelace, with inputs that do not fit,
 or with too little change for what `changeSelection` makes of it, the round without any units tells
 whether a lower fee may pass. What is refused even then is thrown as the first try told it when it
-lacked the same, the need of a shortage an upper bound, else as that round tells it. Otherwise an
-eighth of the units is tried, a 64th and a 512th, before the round without any is taken. Then, each
-round, up to five:
+lacked the same, the need of a shortage an upper bound, else, and always for collateral, as that
+round tells it. Otherwise an eighth of the units is tried, a 64th and a 512th, before the round
+without any is taken. Then, each round, up to five:
 
 1. Balance with the current units, serialize, and evaluate. An evaluator that sets
    `acceptsKnownUtxos` (the default `OfflineEvaluatorScalus`, `TxEmulator`) is handed every UTxO
@@ -436,6 +455,20 @@ round, up to five:
    its units unless evaluation now needs more, those of a round with an input more too. When
    nothing changes, the evaluated transaction is the result (`EVALUATION_NOT_CONVERGED`
    otherwise).
+
+The Plutus scripts that lock the payer's UTxOs run only for those selected. Each is priced at an
+even share, among the redeemers without units of the parts and of the UTxOs that may be selected,
+until a round selects it, and is evaluated in that round; such rounds are not counted among the
+five, as there are at most as many as such UTxOs. While some have no units, each round is balanced
+with estimates in the same order as the first.
+
+What an estimate alone lacks is no need. So the first try, with the highest units, lets in nothing
+of what is to be taken only when needed; the round without any units tells how much of it is, and
+the tries between let in just that. A CIP-30 payer's `getCollateral` is not asked either while a
+lower fee may do without it. A round short of collateral only by the units of an estimate goes to
+the evaluator without it, and is balanced with it once they are known; one whose scripts are
+evaluated, with inputs that leave `collateralSelection` nothing to put up, is balanced again with
+smaller units for the other scripts, as one short of lovelace is.
 
 Execution units given on a part are checked, not replaced: evaluation needing more is
 `EXUNITS_TOO_LOW`. After `evaluator: null` nothing is evaluated: given units are taken as stated,
@@ -520,17 +553,20 @@ error.
   `CANNOT_OBSERVE`, before anything is signed or sent. Other timers only set the pace of waiting
   (`pollMs`, `resendMs`).
 - **Calls.** `sign()` and `run()` sign with the call's `signers`, else the payer, checking every
-  witness against the body, and sign a step given built as any step; the payer gives
-  only the keys it is asked for, and is not asked when none is left. `run()` looks at the chain,
-  then signs, submits and waits for `waitFor` (`"sent"`, `"included"` by default, `"final"`);
-  `refresh()` looks once; `stop()` records that the plan signs and sends nothing more. A plan with a
-  step that will not land, or that was `halted`, sends no step for the first time. `timeoutMs`
-  bounds every request of `run()` (a search, the tip, the store, a submit) by the time left; a
-  signer is bounded by the step's end of validity. `landed`, `live` and `rest` say what landed, what
-  may still land and what is left, as steps `builder.plan` takes; what is left is paid by a plan
-  in its place, `replan({ id, steps? })`, which marks the old plan first, holds the old plan's
-  steps that are in a block and not final as steps of its own, and spends an input of each old
-  transaction that may still land, never by `builder.plan(rest)`.
+  witness against the body, and sign a step given built as any step; the payer gives only the keys
+  it is asked for, and is not asked when none is left. `run()` looks at the chain, then signs,
+  submits and waits for `waitFor` (`"sent"`, `"included"` by default, `"final"`). Which keys of a
+  native script sign is the script's choice, so `missing` lists none of them; as a step that was
+  sent takes no more signatures, `run()` sends one only once they satisfy its scripts; `refresh()`
+  looks once; `stop()` records that the plan signs and sends nothing more. A plan with a step that
+  will not land, or that was `halted`, sends no step for the first time. `timeoutMs` bounds every
+  request of `run()` (a search, the tip, the store, a submit) by the time left; a signer is bounded
+  by the step's end of validity. `landed`, `live` and `rest` say what landed, what may still land
+  and what is left, as steps `builder.plan` takes; what is left is paid by a plan in its place,
+  `replan({ id, steps? })`, which marks the old plan first, holds the old plan's steps that are in a
+  block and not final as steps of its own, and spends an input of each old transaction that may
+  still land (one of a key, else of a native script, else of a Plutus script), never by
+  `builder.plan(rest)`.
 - **The store.** `TxPlanStore` is `load(id)` and a compare-and-set `save(json, expectedRev)`. Every
   change is saved before the method returns; the record holds data only, never a wallet, signer,
   submitter or function (its UTxOs stand in the builder's form), and `resume(id, options)`

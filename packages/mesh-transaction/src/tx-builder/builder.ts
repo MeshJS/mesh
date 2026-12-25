@@ -38,7 +38,13 @@ import {
 } from "@meshsdk/core-cst";
 
 import type { AssembledRedeemer, AssembledTx, RedeemerPart } from "./assemble";
-import type { BalanceContext, Balanced, TxCollateral } from "./balance";
+import type {
+  BalanceContext,
+  Balanced,
+  BarredFor,
+  LetIn,
+  TxCollateral,
+} from "./balance";
 import type { BuiltTx, BuiltTxJSON } from "./built-tx";
 import type { ChainedTx } from "./chain";
 import type { ChangeSelector, SelectChange } from "./change";
@@ -48,9 +54,11 @@ import type {
   CredentialInput,
   OutputPart,
   PlutusWitness,
+  SpendPart,
   TxPart,
   Utxo,
   UtxoInput,
+  ValidityPart,
 } from "./parts/types";
 import type { PlacedUtxos } from "./parts/utxo";
 import type {
@@ -91,13 +99,18 @@ import {
   filteredBy,
   isConsolidable,
   isPoolShortfall,
+  isTooManyPutUp,
+  isWhenNeeded,
   lacksCollateral,
   lovelaceOnly,
   NOTHING_FILTERED,
+  nothingLetIn,
   partsReadRefs,
   partsRefScripts,
   paymentPool,
   refusesChange,
+  runsPlutus,
+  tooManyUnits,
   totalExUnits,
 } from "./balance";
 import { BlindTx, makeBlindTx } from "./blind-tx";
@@ -106,6 +119,7 @@ import {
   bodyOutputs,
   foldTransactions,
   outputUtxo,
+  outRefKey,
   refuseSpentOutRefs,
   spentByTransactions,
   toKnownUtxos,
@@ -154,6 +168,9 @@ import {
   givenPayerEntries,
   readPayerSource,
   readPayerUtxos,
+  refuseLostChange,
+  setApart,
+  spenderOf,
   toAddressText,
   toPayerSource,
 } from "./payer";
@@ -191,7 +208,7 @@ import {
   scanTransaction,
   TxScanError,
 } from "./tx-scan";
-import { countedKeys, signersOf, txSigners } from "./witnesses";
+import { countedKeys, signersOf, staysClosed, txSigners } from "./witnesses";
 
 /**
  * What the builder reads the chain through: every read, the tip and the search; submits when it
@@ -390,13 +407,17 @@ export type BuildEvent =
 
 /** Per-build options */
 export type BuildOptions = {
-  /** Who pays and gets the change; a build without one is MISSING_PAYER */
+  /**
+   * Who pays and gets the change; a build without one is MISSING_PAYER. UTxOs that scripts lock pay
+   * as well when a snapshot gives them as the parts that spend them
+   */
   payer?: Payer;
   /**
    * Which of the payer's UTxOs may be selected, asked about each for payment, and for collateral
-   * when the transaction needs some: `true`, `false`, or `"last"` for one to take only when the
-   * transaction cannot be made without it. UTxOs the parts read (reference inputs, reference
-   * scripts) and script-locked UTxOs are never selected.
+   * when the transaction may put some up: `true`, `false`, or `"last"` for one to take only when
+   * the transaction cannot be made without it. UTxOs the parts read (reference inputs, reference
+   * scripts) are never selected; one that a script locks is, for payment alone, when the payer
+   * gives the part that spends it.
    */
   canSelect?: CanSelect;
   /**
@@ -469,10 +490,11 @@ export type BuildOptions = {
    * read. An object whose bytes are not read, or that lists another number of outputs than they
    * hold, is INVALID_OPTION (`after`). Only change becomes selectable, never
    * an output paid to another: of their change, only the outputs at this build's change address
-   * are selected. A part that names an output they spend is refused with UTXO_NOT_FOUND. Their
-   * collateral inputs stay selectable, since a valid transaction does not spend them. The build
-   * keeps nothing of them: a transaction not given here is not known to it. A plan given here
-   * stands for its steps that are in a block, or may still land: the inputs they spend are not
+   * are selected. A part of the transaction that names an output they spend is refused with
+   * UTXO_NOT_FOUND; one in the payer's `utxos` that reads its script from such an output is left
+   * out. Their collateral inputs stay selectable, since a valid transaction does not spend them.
+   * The build keeps nothing of them: a transaction not given here is not known to it. A plan given
+   * here stands for its steps that are in a block, or may still land: the inputs they spend are not
    * selected, their change at this build's change address is selectable, and their outputs can be
    * named by out ref. A final step stands for its inputs alone: what it spent is never selected,
    * also from a read that still lists it, and what it left is taken from the payer's read. A step
@@ -842,6 +864,8 @@ type AfterTx = ChainedTx & {
   txHash: string;
   outputs: BuiltOutput[];
   withdrawals: Withdrawals;
+  /** What it spends and reads, whole where that is known: of a step of a plan alone */
+  read: readonly Pick<Utxo, "script">[];
 };
 
 /**
@@ -1080,11 +1104,9 @@ const toAfter = (after: unknown, maxBytes: number): AfterTx[] =>
     try {
       return {
         txHash: tx.txHash.toLowerCase(),
-        inputs: (
-          tx.inputs as readonly { txHash: string; outputIndex: number }[]
-        ).map((input) => ({
-          txHash: input.txHash.toLowerCase(),
-          outputIndex: input.outputIndex,
+        inputs: tx.inputs.map(({ txHash, outputIndex }) => ({
+          txHash: txHash.toLowerCase(),
+          outputIndex,
         })),
         outputs: (tx.outputs as unknown[]).map((output): BuiltOutput => ({
           ...readUtxo(output),
@@ -1093,6 +1115,7 @@ const toAfter = (after: unknown, maxBytes: number): AfterTx[] =>
           }),
         })),
         withdrawals: withdrawalsOf(tx),
+        read: [...tx.inputs, ...(tx.referenceInputs ?? [])],
       };
     } catch (error) {
       throw invalidEntry(
@@ -1683,16 +1706,16 @@ const builtRedeemers = (
   });
 };
 
-const runsPlutus = (part: TxPart) =>
-  "witness" in part && part.witness.type === "plutus";
-
-const withExUnits = (part: TxPart, exUnits: ExUnitsPrototype): TxPart => {
+const withExUnits = <P extends TxPart>(
+  part: P,
+  exUnits: ExUnitsPrototype,
+): P => {
   const { witness } = part as Extract<TxPart, { witness: unknown }>;
   if (witness.type !== "plutus") return part;
   return freeze({
     ...part,
     witness: { ...witness, redeemer: { ...witness.redeemer, exUnits } },
-  } as TxPart);
+  });
 };
 
 /** Units halved `times` times, rounded down */
@@ -1703,14 +1726,15 @@ const halved = (units: ExUnitsPrototype, times: number): ExUnitsPrototype => ({
 
 /**
  * Whether what a round refuses may pass at a lower fee: the payer has too little lovelace, and
- * enough of each token; what is selected for the fee does not fit a transaction or an output; or
- * what becomes of the change left is refused
+ * enough of each token; what is selected for the fee does not fit a transaction or an output, or
+ * leaves nothing to put up as collateral; or what becomes of the change left is refused
  */
 const mayBeOverstated = (error: unknown): error is AnyTxBuildError =>
   TxBuildError.is(error, "INSUFFICIENT_FUNDS")
     ? error.details.unit === "lovelace"
     : TxBuildError.is(error, "TX_TOO_LARGE") ||
       TxBuildError.is(error, "VALUE_TOO_LARGE") ||
+      TxBuildError.is(error, "INSUFFICIENT_COLLATERAL") ||
       refusesChange(error);
 
 /**
@@ -2149,9 +2173,10 @@ export class TxBuilder {
    *    and none on another. `guardrail: null` refuses it.
    * 3. Balances: selects inputs from the payer's UTxOs, less those `after` spends and with
    *    its change at the payer's change address, that `canSelect` lets it, with `coinSelection`
-   *    when given, returns change to its change address (or where an output with `change: true`,
-   *    `changeSelection` or `sendAllTo` says), puts up collateral with a collateral return, chosen
-   *    by `collateralSelection`
+   *    when given. Those of keys are selected, and those of scripts that a snapshot gives as the
+   *    parts that spend them. Returns change to its change address (or where an output with
+   *    `change: true`, `changeSelection` or `sendAllTo` says), puts up collateral with a collateral
+   *    return, chosen by `collateralSelection`
    *    when given, and settles the fee. A withdrawal marked `when: "needed"` is taken only when
    *    the transaction cannot be made without it. Collateral inputs given by parts that do not
    *    cover the collateral are topped up from the payer's UTxOs, unless `topUpCollateral` is
@@ -2163,7 +2188,8 @@ export class TxBuilder {
    *    inputs when there are any.
    * 4. Evaluates the scripts with the builder's evaluator, configured with its network, slot
    *    clock and the cost models of step 1, and balances again with their execution units,
-   *    until they settle. A local evaluator gets every UTxO the build knows for the
+   *    until they settle. The script of a payer's UTxO runs only once that UTxO is selected. A
+   *    local evaluator gets every UTxO the build knows for the
    *    transaction's inputs; any other resolves them from its chain, and gets only those of
    *    `knownUtxos` and the outputs of `after`. Units stated on a redeemer are checked, not
    *    replaced, when the builder has an evaluator; after `evaluator: null` they are taken as
@@ -2920,15 +2946,20 @@ export class TxBuilder {
     for (const part of flat)
       for (const utxo of heldUtxos(part)) counter.add(utxoKey(utxo), utxo);
     refuseScripts();
-    // Of knownUtxos only the entries for the out refs the parts name are read; every evaluator is
-    // handed the UTxO the build knows of each out ref given there that the transaction names
+    // Of knownUtxos only the entries for the out refs the parts name are read, those the payer
+    // gives for its UTxOs included; every evaluator is handed the UTxO the build knows of each out
+    // ref given there that the transaction names
+    const named = [
+      ...flat,
+      ...((source.form === "snapshot" && source.spends) || []),
+    ];
     const handed = new Set<string>();
     const checked = checkBuildOptions(
       options ?? {},
       strategies,
       afterBound(this.params),
       new Set(
-        flat
+        named
           .flatMap(inputsOf)
           .map((input) => outRefString(input).toLowerCase()),
       ),
@@ -2996,7 +3027,21 @@ export class TxBuilder {
       withDefaultGuardrails(timed, this.network, governanceProvider),
       signal,
     );
-    const plutus = prepared.some(runsPlutus);
+    // What spends those of the payer's UTxOs scripts lock is looked up with the parts, but for a
+    // part that reads its script from an output `after` spends: what it would spend is left out
+    const { spends = [], scriptMissing }: Partial<PayerRead> =
+      source.form === "snapshot"
+        ? setApart(
+            source,
+            (outRef) => spentByAfter.has(outRef),
+            () => [
+              ...source.snapshot.utxos,
+              ...after.flatMap((tx) => [...tx.outputs, ...tx.read]),
+              ...knownUtxos,
+            ],
+          )
+        : {};
+    const plutus = [...prepared, ...spends].some(runsPlutus);
 
     // The remaining reads start together.
     const paramsRead = this.loadParams();
@@ -3008,7 +3053,7 @@ export class TxBuilder {
           ? this.loadCostModels().then((models) => models ?? [])
           : Promise.resolve([]),
         this.readSource(source, signal),
-        resolveParts(prepared, {
+        resolveParts([...prepared, ...spends], {
           network: this.network,
           ...(this.cache && { provider: this.cache }),
           params: paramsRead,
@@ -3030,7 +3075,9 @@ export class TxBuilder {
       if (!known.has(utxoKey(utxo))) known.set(utxoKey(utxo), utxo);
     // The caller's functions are handed these very objects, and the build goes on with them
     freeze([...payer.utxos, ...known.values()]);
-    const filled = resolved.map((part) =>
+    const ofParts = resolved.slice(0, prepared.length);
+    const ofPayer = resolved.slice(prepared.length) as SpendPart[];
+    const filled = ofParts.map((part) =>
       part.kind === "output" ? withMinCoin(part, params) : part,
     );
     // A deposit the parameters give is in them before anything is selected or priced
@@ -3042,10 +3089,10 @@ export class TxBuilder {
     );
     // The reference scripts the UTxOs of the parts hold are bounded before any input is selected:
     // past the bound, no balance is sought for a transaction no node takes
-    const ofParts = partsRefScripts(resolved, known, declared?.scriptSizes);
-    if (refScriptsBeyond(ofParts))
+    const refScripts = partsRefScripts(ofParts, known, declared?.scriptSizes);
+    if (refScriptsBeyond(refScripts))
       throw refScriptsTooLarge(
-        ofParts,
+        refScripts,
         undefined,
         "the UTxOs its parts spend and read",
       );
@@ -3070,10 +3117,40 @@ export class TxBuilder {
       ...added.map((output) => known.get(utxoKey(output))!),
     ];
     const spentCount = payerUtxos.length - kept.length;
-    // The filter is asked once per build and use, about collateral only when some is put up; its
-    // answers serve every balancing round
+    // How those of them that scripts lock are spent. One without a part for it is not selected, nor
+    // one whose native script stays closed in the transaction's validity interval, whoever signs
+    const unlocked = new Map<string, SpendPart>();
+    const barred = new Map<string, BarredFor>();
+    if (spends.length > 0 || scriptMissing !== undefined) {
+      const changeOfAfter = new Set(
+        after.flatMap((tx) =>
+          tx.outputs.filter((output) => output.change).map(utxoKey),
+        ),
+      );
+      const isChange = (utxo: Utxo) => changeOfAfter.has(utxoKey(utxo));
+      const spendOf = spenderOf(ofPayer, isChange);
+      const missingOf = spenderOf(scriptMissing, isChange);
+      const interval = filled.find(
+        (part): part is ValidityPart => part.kind === "validity",
+      );
+      for (const utxo of selectable) {
+        const key = utxoKey(utxo);
+        const part = spendOf(utxo);
+        if (part?.witness.type === "key") continue;
+        if (part === undefined) {
+          if (missingOf(utxo)) barred.set(key, "scriptMissing");
+        } else if (
+          part.witness.type === "native" &&
+          staysClosed(part.witness, interval)
+        )
+          barred.set(key, "timeLocked");
+        else unlocked.set(key, part);
+      }
+    }
+    // The filter is asked once per build and use, about collateral only when some may be put up;
+    // its answers serve every balancing round
     const filteredFor = (use: SelectionUse) =>
-      filteredBy(canSelect!, filled, selectable, use);
+      filteredBy(canSelect!, filled, selectable, use, unlocked);
     const payment = canSelect && filteredFor("payment");
     const filtered = payment && {
       payment,
@@ -3082,33 +3159,59 @@ export class TxBuilder {
           ? filteredFor("collateral")
           : NOTHING_FILTERED,
     };
+    const { pool } = paymentPool(filled, selectable, {
+      ...(payment && { refused: payment.refused }),
+      unlocked,
+      barred,
+    });
     emit({
       type: "payer",
       changeAddress: payer.changeAddress,
       utxos: payerUtxos.length,
-      selectable: paymentPool(filled, selectable, payment?.refused).pool.length,
+      selectable: pool.length,
     });
     if (fetched.length > 0) emit({ type: "fetched", outRefs: fetched });
 
-    // Execution units: as given, or placeholders until evaluation fills them in
-    const redeemerParts = filled.flatMap((part, i) =>
-      runsPlutus(part) ? [i] : [],
-    );
-    const given = new Map<number, ExUnitsPrototype>();
-    for (const i of redeemerParts) {
-      const { witness } = filled[i] as { witness: PlutusWitness };
-      if (witness.redeemer.exUnits) given.set(i, witness.redeemer.exUnits);
+    // Execution units: as given, or placeholders until evaluation fills them in. A Plutus script
+    // is told by the position of its part, or by the out ref of the payer's UTxO it locks
+    type ScriptKey = number | string;
+    const given = new Map<ScriptKey, ExUnitsPrototype>();
+    const open: ScriptKey[] = [];
+    const mayRun = [
+      ...filled.entries(),
+      ...pool.map(
+        (utxo) => [utxoKey(utxo), unlocked.get(utxoKey(utxo))] as const,
+      ),
+    ];
+    for (const [key, part] of mayRun) {
+      if (!part || !runsPlutus(part)) continue;
+      const { redeemer } = (part as { witness: PlutusWitness }).witness;
+      if (redeemer.exUnits) given.set(key, redeemer.exUnits);
+      else open.push(key);
     }
-    const open = redeemerParts.filter((i) => !given.has(i));
     if (open.length > 0 && !this.evaluator)
       throw new TxBuildError(
         "MISSING_EVALUATOR",
         `${open.length} redeemer(s) have no execution units, and the builder has no evaluator`,
       );
-    const units = new Map<number, ExUnitsPrototype>(
-      open.map((i) => [i, placeholderUnits(params, given, open.length)]),
+    // The scripts of the parts share what a transaction may use among them; each of the payer's
+    // UTxOs, few of which are selected, is priced at a share among all
+    const isPart = (key: ScriptKey): key is number => typeof key === "number";
+    const openParts = open.filter(isPart).length;
+    const givenToParts = Array.from(given).flatMap(([key, each]) =>
+      isPart(key) ? [each] : [],
     );
-    const evaluated = new Set<number>();
+    const units = new Map(
+      open.map((key) => [
+        key,
+        placeholderUnits(
+          params,
+          givenToParts,
+          isPart(key) ? openParts : open.length,
+        ),
+      ]),
+    );
+    const evaluated = new Set<ScriptKey>();
 
     const context: BalanceContext = {
       params,
@@ -3121,6 +3224,7 @@ export class TxBuilder {
       ...(selectCollateral && { collateralSelection: selectCollateral }),
       ...(selectChange && { changeSelection: selectChange }),
       ...(payerInputs !== undefined && { payerInputs }),
+      ...(barred.size > 0 && { barred }),
       checkOutput: (part) => checkNetworks(this.network, partEntries(part)),
       ...(sendAllTo !== undefined && { sendAllTo }),
       known,
@@ -3136,15 +3240,25 @@ export class TxBuilder {
 
     // The collateral fallback of a CIP-30 payer is asked once per build, and only when no try to
     // balance does and the payer's own UTxOs did not cover the collateral of one whose units are
-    // settled, alone or added to the given collateral inputs, which stay. An error that says more
-    // than a lack of collateral stands when it has none, or too little
+    // settled, alone or added to the given collateral inputs, which stay; and not while a lower fee
+    // may do without it. An error that says more than a lack of collateral stands when it has none,
+    // or too little
     let collateralAsked = false;
-    const balanceRound = async (roundParts: TxPart[], provisional: boolean) => {
+    const balanceRound = async (
+      roundParts: TxPart[],
+      own: Pick<BalanceContext, "unevaluated" | "unlocked" | "letIn">,
+      mayAsk: boolean,
+    ) => {
       try {
-        return balance(roundParts, { ...context, provisional });
+        return balance(roundParts, { ...context, ...own });
       } catch (error) {
         const { getCollateral } = payerRead;
-        if (collateralAsked || !getCollateral || !lacksCollateral(error))
+        if (
+          collateralAsked ||
+          !mayAsk ||
+          !getCollateral ||
+          !lacksCollateral(error)
+        )
           throw error;
         collateralAsked = true;
         try {
@@ -3160,31 +3274,82 @@ export class TxBuilder {
               spent: spentByAfter,
             },
           );
-          return balance(roundParts, { ...context, provisional });
+          return balance(roundParts, { ...context, ...own });
         } catch (asked) {
           throw stands(error, asked) ? error : asked;
         }
       }
     };
 
-    /** Balances a round, the units of the scripts not evaluated yet halved `halvings` times */
-    const roundAt = async (halvings: number) => {
-      const provisional = evaluated.size < open.length;
-      const roundParts = filled.map((part, i) => {
-        const exUnits = units.get(i);
-        if (!exUnits) return part;
-        return withExUnits(
-          part,
-          evaluated.has(i) ? exUnits : halved(exUnits, halvings),
-        );
-      });
+    const isEvaluated = (key: ScriptKey) =>
+      given.has(key) || evaluated.has(key);
+    /**
+     * Balances a round, the units of the scripts not evaluated yet halved `halvings` times
+     * @param letIn What is let in, and no more, of what is to be taken only when needed; left out:
+     *   as much as the round needs
+     * @returns with it the script each part of the round runs, and whether its fee is of
+     *   placeholder units that may be made smaller
+     */
+    const roundAt = async (halvings = 0, letIn?: LetIn) => {
+      const scriptOf = new Map<TxPart, ScriptKey>();
+      const priced = <P extends TxPart>(part: P, key: ScriptKey): P => {
+        const exUnits = units.get(key);
+        const own = exUnits
+          ? withExUnits(
+              part,
+              evaluated.has(key) ? exUnits : halved(exUnits, halvings),
+            )
+          : part;
+        scriptOf.set(own, key);
+        return own;
+      };
+      const left = open.filter((key) => !evaluated.has(key));
+      /** Whether the units, and so the fee, may be made smaller */
+      const reducible =
+        left.length > 0 && halvings < NO_UNITS && fee === undefined;
+      const balanced = await balanceRound(
+        filled.map((part, i) => priced(part, i)),
+        {
+          ...(letIn && { letIn }),
+          ...(left.length > 0 && {
+            unevaluated: {
+              parts: left.some(isPart),
+              utxos: new Set(left.filter((key) => !isPart(key)) as string[]),
+              whole: halvings === 0 && evaluated.size === 0,
+            },
+          }),
+          ...(unlocked.size > 0 && {
+            unlocked: new Map(
+              Array.from(unlocked, ([key, part]) => [key, priced(part, key)]),
+            ),
+          }),
+        },
+        !reducible,
+      );
       return {
-        roundParts,
-        balanced: await balanceRound(roundParts, provisional),
-        /** Whether its fee is of placeholder units */
-        overstated: provisional && fee === undefined && halvings < NO_UNITS,
+        balanced,
+        scriptOf,
+        overstated:
+          reducible &&
+          balanced.assembled.redeemers.some(
+            ({ part }) => !isEvaluated(scriptOf.get(part)!),
+          ),
       };
     };
+    /**
+     * Whether the payer has something a transaction takes only when it cannot be made without it
+     */
+    const spares =
+      filled.some(isWhenNeeded) ||
+      (filtered !== undefined &&
+        filtered.payment.last.size + filtered.collateral.last.size > 0);
+    /** Whether another round may do what this one refuses: at a lower fee, or with more let in */
+    const mayPass = (error: unknown) =>
+      mayBeOverstated(error) ||
+      (spares &&
+        (TxBuildError.is(error, "INSUFFICIENT_FUNDS") ||
+          TxBuildError.is(error, "EXUNITS_EXCEEDED") ||
+          isTooManyPutUp(error)));
     /**
      * How the scripts failed at a fee of placeholder units. A script may refuse what only the
      * estimate makes, a fee past its own bound or an input selected for that fee, or take more
@@ -3192,18 +3357,22 @@ export class TxBuilder {
      */
     let failed: unknown;
     /**
-     * The round before evaluation. Its placeholder units overstate the fee. When that is refused,
-     * the round without any units says whether a lower fee may pass, and smaller ones are tried,
-     * for the evaluator to say what the scripts take. What is refused without any is refused for
-     * certain: with the first error when the two are of one kind, as its need is an upper bound
+     * The next round. While some scripts have placeholder units, which overstate the fee, the first
+     * try is at the highest ones, and lets in nothing of what is to be taken only when needed. When
+     * that is refused, the round without any units says what the transaction needs for certain:
+     * just that is let in at the estimates tried next, from the highest down, for the evaluator to
+     * say what the scripts take. What is refused without any units is refused for certain: with the
+     * error of the highest estimate when that is of the same kind, as its need is an upper bound
      */
-    const firstRound = async () => {
-      let refused: AnyTxBuildError | undefined;
+    const nextRound = async () => {
+      // A fee the caller gave does not depend on the units
+      if (evaluated.size === open.length || fee !== undefined) return roundAt();
+      let refused: unknown;
       if (failed === undefined)
         try {
-          return await roundAt(0);
+          return await roundAt(0, nothingLetIn(filled));
         } catch (error) {
-          if (fee !== undefined || !mayBeOverstated(error)) throw error;
+          if (!mayPass(error)) throw error;
           refused = error;
         }
       let least: Awaited<ReturnType<typeof roundAt>>;
@@ -3211,26 +3380,58 @@ export class TxBuilder {
         least = await roundAt(NO_UNITS);
       } catch (error) {
         if (!mayBeOverstated(error)) throw error;
-        throw failed ?? (refused?.code === error.code ? refused : error);
+        if (failed !== undefined) throw failed;
+        if (spares)
+          try {
+            return await roundAt(0);
+          } catch (first) {
+            refused = first;
+          }
+        // What a wallet answered, asked for collateral in that round alone, is told by its error
+        throw TxBuildError.is(refused, error.code) &&
+          error.code !== "INSUFFICIENT_COLLATERAL"
+          ? refused
+          : error;
       }
       if (failed === undefined)
-        for (const halvings of PLACEHOLDER_HALVINGS)
+        for (const halvings of spares
+          ? [0, ...PLACEHOLDER_HALVINGS]
+          : PLACEHOLDER_HALVINGS)
           try {
-            return await roundAt(halvings);
+            return await roundAt(halvings, least.balanced.letIn);
           } catch (error) {
-            if (!mayBeOverstated(error)) throw error;
+            if (!mayPass(error)) throw error;
           }
       return least;
     };
+    const refuseLost = (balanced: Balanced, cause?: unknown) =>
+      refuseLostChange(
+        balanced,
+        // The version of a script the transaction runs is known for certain: it is read last
+        [...(scriptMissing ?? []), ...resolved],
+        {
+          changeAddress: payer.changeAddress,
+          ...(sendAllTo !== undefined && { sendAllTo }),
+        },
+        cause,
+      );
+    const finished = (balanced: Balanced) => {
+      const built = this.finish(balanced, params, costModels, warnings, fee, {
+        known,
+        ...(declared && { stated: declared.scriptSizes }),
+      });
+      refuseLost(balanced);
+      return built;
+    };
 
-    for (let round = 0; round < MAX_EVALUATION_ROUNDS; round++) {
-      const { roundParts, balanced, overstated } =
-        evaluated.size < open.length ? await firstRound() : await roundAt(0);
-      if (redeemerParts.length === 0 || !this.evaluator)
-        return this.finish(balanced, params, costModels, warnings, fee, {
-          known,
-          ...(declared && { stated: declared.scriptSizes }),
-        });
+    // The scripts of the parts are all evaluated in the first round, one of the payer's UTxOs in
+    // the round that selects it first: such rounds are as many as those UTxOs at most, and not
+    // counted
+    let counted = 0;
+    for (let round = 0; counted < MAX_EVALUATION_ROUNDS; round++) {
+      const { balanced, scriptOf, overstated } = await nextRound();
+      if (balanced.assembled.redeemers.length === 0 || !this.evaluator)
+        return finished(balanced);
 
       const tx = this.serialize(balanced.assembled.prototype);
       // A serializer's answer that is no transaction is its own fault, not the scripts'
@@ -3244,7 +3445,12 @@ export class TxBuilder {
         );
       } catch (error) {
         if (!TxBuildError.is(error, "EVALUATION_FAILED")) throw error;
-        if (!overstated) throw failed ?? error;
+        if (!overstated) {
+          // Change that would be lost is told first, whatever the scripts fail for: a V1 script
+          // fails for the inline datum of that very change
+          refuseLost(balanced, failed ?? error);
+          throw failed ?? error;
+        }
         failed = error;
         continue;
       }
@@ -3256,19 +3462,19 @@ export class TxBuilder {
         ),
       });
       // Redeemers belong to the very part objects given to balancing
-      const position = new Map(roundParts.map((part, i) => [part, i]));
       const tooLow = unitsTooLow(
         balanced.assembled.redeemers,
         results,
-        (part) => given.get(position.get(part)!),
+        (part) => given.get(scriptOf.get(part)!),
       );
       if (tooLow && !overstated) throw tooLow;
       failed = tooLow;
       if (tooLow) continue;
 
       let settled = true;
+      let selected = false;
       for (const redeemer of balanced.assembled.redeemers) {
-        const i = position.get(redeemer.part)!;
+        const key = scriptOf.get(redeemer.part)!;
         const result = results.get(`${redeemer.tag}:${redeemer.index}`);
         if (!result)
           throw new TxBuildError(
@@ -3280,22 +3486,20 @@ export class TxBuilder {
               details: { tx, failures: [] },
             },
           );
-        if (given.has(i)) continue;
-        const current = units.get(i)!;
-        if (!evaluated.has(i)) {
-          units.set(i, result);
-          evaluated.add(i);
+        if (given.has(key)) continue;
+        const current = units.get(key)!;
+        if (!evaluated.has(key)) {
+          units.set(key, result);
+          evaluated.add(key);
           settled = false;
+          if (!isPart(key)) selected = true;
         } else if (exceeds(result, current)) {
-          units.set(i, maxUnits(result, current));
+          units.set(key, maxUnits(result, current));
           settled = false;
         }
       }
-      if (settled)
-        return this.finish(balanced, params, costModels, warnings, fee, {
-          known,
-          ...(declared && { stated: declared.scriptSizes }),
-        });
+      if (settled) return finished(balanced);
+      if (!selected) counted++;
     }
     throw new TxBuildError(
       "EVALUATION_NOT_CONVERGED",
@@ -3308,12 +3512,30 @@ export class TxBuilder {
    * UTxOs through the provider), or a snapshot, which is converted without any request. For many
    * builds on one read. Each out ref is listed once: two entries for one out ref must hold the
    * same, and the same UTxO listed again is one.
+   *
+   * What it returns are UTxOs alone: for a build to select those a script locks, each is given back
+   * as the part that spends it, `spend.native({ utxo, script })` or `spend.plutus(...)`. A snapshot
+   * that holds such parts is a payer already, and is refused here rather than returned without
+   * them.
    * @throws TxBuildError NETWORK_MISMATCH, MISSING_PAYER, INVALID_OPTION, WALLET_FAILED,
    *   PROVIDER_FAILED (the last three also for two entries that name one output and differ);
    *   MISSING_FETCHER when the UTxOs have to be read through a provider and there is none
    */
   async readPayer(payer: Payer): Promise<PayerSnapshot> {
-    return (await this.readGivenPayer(payer)).snapshot;
+    const { snapshot, spends } = await this.readGivenPayer(payer);
+    if (spends)
+      throw new TxBuildError(
+        "INVALID_OPTION",
+        "invalid payer: its utxos hold parts that spend them; such a snapshot has nothing to read, and is given to a build as it is",
+        {
+          details: {
+            option: "payer",
+            value: "spend",
+            allowed: "a payer whose utxos are UTxOs alone",
+          },
+        },
+      );
+    return snapshot;
   }
 
   /**
@@ -3657,16 +3879,8 @@ export class TxBuilder {
       scripts.stated,
     );
     if (refScriptsBeyond(refScripts)) throw refScriptsTooLarge(refScripts);
-    const total = totalExUnits(assembled);
-    if (
-      total.mem > BigInt(params.maxTxExMem) ||
-      total.steps > BigInt(params.maxTxExSteps)
-    )
-      throw new TxBuildError(
-        "EXUNITS_EXCEEDED",
-        `the scripts need ${total.mem} memory and ${total.steps} steps, more than the ${params.maxTxExMem} and ${params.maxTxExSteps} a transaction may use`,
-        { details: total },
-      );
+    const beyond = tooManyUnits(assembled, params);
+    if (beyond) throw beyond;
 
     const prototype = assembled.prototype;
     let tx = this.serialize(prototype);
@@ -3726,7 +3940,7 @@ export class TxBuilder {
       txHash,
       prototype,
       fee: balanced.fee,
-      exUnits: total,
+      exUnits: totalExUnits(assembled),
       redeemers: builtRedeemers(assembled, (r) => r.exUnits, computed),
       inputs: body.inputs.map((i) =>
         inputs.get(`${i.transaction_id}#${i.index}`)!,
@@ -3797,12 +4011,12 @@ const collateralTotal = (
  */
 const placeholderUnits = (
   params: Protocol,
-  given: Map<number, ExUnitsPrototype>,
+  given: readonly ExUnitsPrototype[],
   count: number,
 ): ExUnitsPrototype => {
   let mem = BigInt(params.maxTxExMem);
   let steps = BigInt(params.maxTxExSteps);
-  for (const units of given.values()) {
+  for (const units of given) {
     mem -= BigInt(units.mem);
     steps -= BigInt(units.steps);
   }

@@ -43,10 +43,11 @@ export interface WithdrawalPubKeyParams extends WithdrawalParams {
   /**
    * `"needed"`: the transaction has the withdrawal only when it cannot be made without it: when the
    * payer's UTxOs, those `canSelect` answers `"last"` for left out, do not pay, or as many of them
-   * as it takes do not fit. As collateral those UTxOs are put up first. Several are taken in the
-   * order of the parts, each added to those before it, and an empty account never. Nor is one taken
-   * when an output with `change: true` is at another address than the payer's change address: the
-   * rewards would go there. Left out: the transaction always has it
+   * as it takes do not fit, or run Plutus scripts for which there are not units or collateral
+   * enough. As collateral those UTxOs are put up first. Several are taken in the order of the parts,
+   * each added to those before it, and an empty account never. Nor is one taken when an output with
+   * `change: true` is at another address than the payer's change address: the rewards would go
+   * there. Left out: the transaction always has it
    */
   when?: "needed";
 }

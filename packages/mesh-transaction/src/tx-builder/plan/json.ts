@@ -1670,6 +1670,7 @@ export const encodeGiven = (given: StepGiven) => ({
   ...(given.options !== undefined && {
     options: encodeValue(given.options) as Record<string, unknown>,
   }),
+  ...(given.payerParts === true && { payerParts: true as const }),
 });
 
 const encodeStep = (step: StepRecord): TxStepJSON => ({
@@ -2136,7 +2137,7 @@ export const decodeTx = (
 
 const decodeGiven = (value: unknown, path: string): StepGiven => {
   const json = object(value, path);
-  known(json, ["parts", "options"], path);
+  known(json, ["parts", "options", "payerParts"], path);
   let parts: (TxPart | LinkedPart)[];
   try {
     parts = decodeParts(list(json.parts, `${path}.parts`), { links: true });
@@ -2146,11 +2147,16 @@ const decodeGiven = (value: unknown, path: string): StepGiven => {
       throw new UnreadContent(`${path}.${error.message}`);
     throw error;
   }
+  const options =
+    json.options === undefined
+      ? undefined
+      : decodeOptions(json.options, STEP_OPTIONS, `${path}.options`);
+  if (json.payerParts !== undefined && json.payerParts !== true)
+    unread(`${path}.payerParts is ${show(json.payerParts)}, not true`);
   return {
     parts,
-    ...(json.options !== undefined && {
-      options: decodeOptions(json.options, STEP_OPTIONS, `${path}.options`),
-    }),
+    ...(options !== undefined && { options }),
+    ...(json.payerParts === true && { payerParts: true as const }),
   };
 };
 

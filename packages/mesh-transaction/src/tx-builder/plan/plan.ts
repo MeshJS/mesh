@@ -40,6 +40,7 @@ import type {
   TxPlanStatus,
   TxPlanStore,
   TxStep,
+  TxStepJSON,
 } from "./types";
 import {
   abortable,
@@ -65,7 +66,7 @@ import {
 } from "../options";
 import { TxPartError } from "../parts/errors";
 import { isLinkedPart } from "../parts/unresolved";
-import { toPayerSource } from "../payer";
+import { addressWithSpends, toPayerSource } from "../payer";
 import {
   countedWitnesses,
   isWallet,
@@ -81,7 +82,7 @@ import {
   withHeldWitnesses,
   withKeptWitnessSet,
 } from "../sign";
-import { askedKeys, countedKeys } from "../witnesses";
+import { askedKeys, countedKeys, scriptsLackSignatures } from "../witnesses";
 import {
   advancePlan,
   isDeadStep,
@@ -393,6 +394,15 @@ const sameSteps = (a: PlanRecord, b: PlanRecord) =>
 const plainOf = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
 
 /**
+ * What a step was given, as two calls with it are compared: not whether its payer came with parts,
+ * which the same list read anew may not hold
+ */
+const comparedGiven = ({
+  payerParts: _,
+  ...given
+}: NonNullable<TxStepJSON["given"]>) => given;
+
+/**
  * Whether a step was given the same parts and options as recorded; parts that hold a redeemer
  * function are never the same
  */
@@ -400,8 +410,8 @@ const sameGiven = (recorded: StepGiven | undefined, given: StepGiven) => {
   if (recorded === undefined) return false;
   try {
     return sameJson(
-      plainOf(encodeGiven(recorded)),
-      plainOf(encodeGiven(given)),
+      plainOf(comparedGiven(encodeGiven(recorded))),
+      plainOf(comparedGiven(encodeGiven(given))),
     );
   } catch {
     return false;
@@ -609,6 +619,29 @@ const ownKeys = (offered: readonly KeyWitness[]): KeyWitness[] =>
     const keyHash = keyHashOfVkey(witness.vkey);
     return keyHash === undefined ? [] : [{ ...witness, keyHash }];
   });
+
+/**
+ * Whether a step every key of which has signed lacks signatures all the same: its native scripts
+ * ask for more. A step is sent once and for all with the witnesses it has, so it is not sent
+ * without. Told of a step this plan has not sent, one that another party sent included
+ */
+const lacksScriptSignatures = (step: StepRecord) =>
+  step.sends === 0 &&
+  missingKeys(step).length === 0 &&
+  scriptsLackSignatures(
+    step.built.signers.nativeScripts,
+    new Set(
+      ownKeys(step.witnesses)
+        .filter((witness) => witness.kind === "vkey")
+        .map((witness) => witness.keyHash),
+    ),
+    step.built.validity,
+  );
+
+/** Whether a step lacks the bootstrap witness of an input at a Byron address */
+const lacksBootstraps = ({ built, witnesses }: StepRecord) =>
+  witnesses.filter((witness) => witness.kind === "bootstrap").length <
+  built.signers.byronAddresses.length;
 
 /** The witnesses a step keeps of those offered: those its fee counts, by the record now */
 const keptOf = (step: StepRecord, offered: readonly KeyWitness[]) =>
@@ -874,7 +907,7 @@ export class TxPlan {
    * plan built: the signers are handed its body, for the keys that have not signed it yet. A
    * transaction of another party is read before it is given (its `missing`, `collateral` and
    * `warnings`); a key the application does not want to sign it with is not among the signers.
-   * @throws TxPlanError MISSING_SIGNATURES when a step needs keys and nobody can sign;
+   * @throws TxPlanError MISSING_SIGNATURES when a step lacks signatures and nobody can sign;
    *   SIGN_DECLINED, SIGNER_FAILED, with the step in `error.step`: the witnesses already
    *   recorded stay; INVALID_STATE (`stopped`) for a plan that was stopped, a step of which
    *   will not land, or that came to `stopped` once
@@ -898,7 +931,17 @@ export class TxPlan {
       const needing = state.record.steps.filter(needsWitnesses);
       if (needing.length === 0) return this;
       const signers = given ?? (state.signer && [state.signer]);
-      if (signers === undefined) throw this.#missingSignatures(needing[0]!);
+      if (signers === undefined) {
+        // One whose scripts have what they ask for may take a signature more, and needs none
+        const lacking = needing.find(
+          (step) =>
+            missingKeys(step).length > 0 ||
+            lacksScriptSignatures(step) ||
+            lacksBootstraps(step),
+        );
+        if (lacking === undefined) return this;
+        throw this.#missingSignatures(lacking);
+      }
       const tip = await this.#readTip(state, this.#ask(signal));
       for (const step of needing)
         await this.#signStep(
@@ -1217,11 +1260,11 @@ export class TxPlan {
 
   /**
    * Drives the plan. It looks at the chain first. Then the first step that is not in a block is
-   * signed if it still needs signatures, sent, and waited for; then the next one. A step is sent
-   * only when every step before it is in a block. A step that was sent is sent again, the same
-   * bytes, every `resendMs` until it is found. The call returns when the plan reached `waitFor`.
-   * It can be repeated at any time, by any process that holds the plan: it goes on from what the
-   * chain shows.
+   * signed if it still needs signatures, those its native scripts ask for among them, sent, and
+   * waited for; then the next one. A step is sent only when every step before it is in a block;
+   * from then on it takes no more signatures. A step that was sent is sent again, the same bytes,
+   * every `resendMs` until it is found. The call returns when the plan reached `waitFor`. It can be
+   * repeated at any time, by any process that holds the plan: it goes on from what the chain shows.
    *
    * A refusal of the ledger counts only when no delivery of the step may have gone through, a
    * search after it does not find the step, and every step and every transaction of `after` it
@@ -1389,21 +1432,22 @@ export class TxPlan {
    *   once its end and the margin have passed by the tip and the clock and this call's search
    *   answered that it does not find it; until then, also while the search fails, the call waits
    *   (CANNOT_OBSERVE, `unconfirmed`). The application gives the steps of the new plan.
-   * - What the new plan cannot hold is waited for, CANNOT_OBSERVE (`unconfirmed`): a
-   *   transaction in a block with a failed script, and a transaction of a plan before this one
-   *   that a look found in a block, each until it is final; a step in a block this call's
-   *   search gave no answer for; a step built that cannot stand on the step before it of its
-   *   payer when that step is in a block (the payer's read does not list its change, or
-   *   `canSelect` refuses it), and an old transaction that only a step in a block keeps from
-   *   landing beside a step built that does not stand on that step, each until that step is
-   *   final; a plan whose every step is final or in a block, which has nothing left to pay,
-   *   until it is final (then INVALID_STATE, `final`): to pay more, `add` steps to it while it
-   *   is pending, or make a plan after it (`after`). One that is not takes no step: a stopped
-   *   one (by `stop()`, a mark, or a look that found a transaction of the plans before it)
-   *   sends nothing more, and one that came to stopped by its steps once sends no step it never
-   *   sent; once a rollback leaves a step of it open the same call makes the plan in its place.
-   *   An address that lists an output of a transaction of those plans the search does not find
-   *   refuses the call the same way.
+   * - What the new plan cannot hold is waited for, CANNOT_OBSERVE (`unconfirmed`): a transaction in
+   *   a block with a failed script, and a transaction of a plan before this one that a look found
+   *   in a block, each until it is final; a step in a block this call's search gave no answer for;
+   *   a step built that cannot stand on the step before it of its payer when that step is in a
+   *   block (the payer's read does not list its change, `canSelect` refuses it, or a native script
+   *   locks it that does not hold in this step's validity interval, or that the payer's part reads
+   *   from an output that is not there for this step), and an old transaction that
+   *   only a step in a block keeps from landing beside a step built that does not stand on that
+   *   step, each until that step is final; a plan whose every step is final or in a block, which
+   *   has nothing left to pay, until it is final (then INVALID_STATE, `final`): to pay more, `add`
+   *   steps to it while it is pending, or make a plan after it (`after`). One that is not takes no
+   *   step: a stopped one (by `stop()`, a mark, or a look that found a transaction of the plans
+   *   before it) sends nothing more, and one that came to stopped by its steps once sends no step
+   *   it never sent; once a rollback leaves a step of it open the same call makes the plan in its
+   *   place. An address that lists an output of a transaction of those plans the search does not
+   *   find refuses the call the same way.
    * - Every other transaction of those plans is one the new plan must not land beside. The first
    *   step built for a payer spends an input of each that may still land and stands on no other,
    *   also of one called dead, that the payer still holds: the ledger then takes one of the two and
@@ -1666,8 +1710,27 @@ export class TxPlan {
         );
       // No prototype: `in` sees the steps left alone, never an inherited name
       const left: Record<string, PlanStep> = Object.create(null);
-      for (const step of leftOf(base, classes)) {
-        const given = stepAsGiven(builder, step);
+      const open = leftOf(base, classes);
+      // A step whose own payer was given with parts, which no record holds, is paid by the payer of
+      // the call when that has its change address, whatever it holds now, else by the object's when
+      // that has it and holds parts: the address alone could not spend what a script locks. Any
+      // other step is paid from its payer's address, never from a list with more than the
+      // application gave it
+      const called =
+        opts.payer !== undefined &&
+        open.some(
+          ({ given }) => given?.payerParts && given.options?.changeAddress,
+        )
+          ? await abortable(addressOf(opts.payer), signal, CALL)
+          : undefined;
+      const payerAt = (address: string): Payer => {
+        if (address === called) return opts.payer!;
+        return addressWithSpends(state.payer) === address
+          ? state.payer!
+          : address;
+      };
+      for (const step of open) {
+        const given = stepAsGiven(builder, step, payerAt);
         if (given !== undefined) left[step.name] = given;
       }
       if (Object.keys(left).length === 0)
@@ -1679,7 +1742,7 @@ export class TxPlan {
       // reads are checked, and once this look calls it expired: a read that lists an output of
       // a step the search does not find tells that the step may have landed, and so may one
       // that is not past the margin
-      late = leftOf(base, classes).filter(
+      late = open.filter(
         (step) =>
           step.name in left &&
           ownEndOf(step) &&
@@ -1690,7 +1753,13 @@ export class TxPlan {
       // in the new plan. Refused once the payers' reads are checked: a read that lists an output
       // of the step below, which the search does not find, tells that it may still land
       unheld = blockedPrebuilt(base, left, takenNames);
-      read = readReplanSteps(builder, left, callOptions, false);
+      // Whoever pays for them now, what they were paid by before is kept for the next replan
+      const marked = new Set(
+        open.filter((step) => step.given?.payerParts).map((step) => step.name),
+      );
+      read = readReplanSteps(builder, left, callOptions, false).map((step) =>
+        marked.has(step.name) ? { ...step, payerParts: true as const } : step,
+      );
     } else {
       const final = own.filter((step) => keptNames.has(step.name));
       if (final.length > 0)
@@ -1791,7 +1860,7 @@ export class TxPlan {
       taken,
       cannotStand: (step, on, why) =>
         this.#unconfirmed(
-          `step ${JSON.stringify(step)} cannot stand on step ${JSON.stringify(on.name)} (${on.txHash}), which is in a block and not final: ${why}; the call passes once that step is final, or with steps that spend an output of it`,
+          `step ${JSON.stringify(step)} cannot stand on step ${JSON.stringify(on.name)} (${on.txHash}), which is in a block and not final: ${why}; the call passes with steps that spend an output of it, and once that step is final this one need not stand on it: it then takes what the payer's UTxOs hold`,
           on.txHash,
         ),
     });
@@ -2524,9 +2593,15 @@ export class TxPlan {
 
   #missingSignatures(step: StepRecord) {
     const missing = missingOf(step);
+    const what =
+      missing.length > 0
+        ? `${missing.length} key(s) the step needs have not signed it`
+        : lacksScriptSignatures(step)
+          ? "a native script of the step asks for more signatures than it has"
+          : "the step spends an output at a Byron address without the bootstrap witness of that address";
     return this.#error(
       "MISSING_SIGNATURES",
-      `${missing.length} key(s) the step needs have not signed it, and nobody in this call can sign: give signers, a payer that signs, or addWitnesses; nothing was sent`,
+      `${what}, and nobody in this call can sign: give signers, a payer that signs, or addWitnesses; nothing was sent`,
       { details: { missing }, step },
     );
   }
@@ -3302,7 +3377,8 @@ export class TxPlan {
       }
       const signers =
         call.signers ?? (state.signer ? [state.signer] : undefined);
-      switch (step.status) {
+      const unsigned = lacksScriptSignatures(step);
+      switch (step.status === "signed" && unsigned ? "built" : step.status) {
         case "built": {
           if (pastUntil(step, state.lastTip)) {
             await this.#pauseAndLook(state, call, step, PAST_UNTIL);
@@ -3349,7 +3425,7 @@ export class TxPlan {
           continue;
         }
         case "sent": {
-          if (signedTxOf(step) === undefined) {
+          if (signedTxOf(step) === undefined || unsigned) {
             // Sent by another party, and the plan does not hold every witness of it: the call's
             // signers are asked once, and the step is waited for like any step sent
             if (signers !== undefined && !signedHere.has(step.name)) {
@@ -3412,6 +3488,7 @@ export class TxPlan {
         if (
           (now.status !== "sent" && now.status !== "rejected") ||
           signedTxOf(now) === undefined ||
+          lacksScriptSignatures(now) ||
           standsOnDead(state.record, now)
         )
           continue;
@@ -3821,10 +3898,12 @@ const stepsRefused = (reason: string) =>
  * A step of a record as `builder.plan` takes it, as `rest` gives it: its parts and own options,
  * with its own payer's change address as its payer; a step given built as that transaction.
  * Undefined for a consolidation step
+ * @param payerAt The payer to give in place of the address of one that was given with parts
  */
 const stepAsGiven = (
   builder: TxBuilder,
   step: StepRecord,
+  payerAt: (changeAddress: string) => Payer = (address) => address,
 ): PlanStep | undefined => {
   if (step.kind === "prebuilt") return prebuiltOf(builder, step);
   if (step.kind === "consolidation" || step.given === undefined)
@@ -3833,7 +3912,10 @@ const stepAsGiven = (
   const { changeAddress, ...options } = step.given.options ?? {};
   const own =
     typeof changeAddress === "string"
-      ? { payer: changeAddress, ...options }
+      ? {
+          payer: step.given.payerParts ? payerAt(changeAddress) : changeAddress,
+          ...options,
+        }
       : options;
   return Object.keys(own).length === 0
     ? parts
@@ -4095,7 +4177,7 @@ const shapeOf = (record: PlanRecord, added = false) => {
       .map((step) => ({
         name: step.name,
         kind: step.kind,
-        given: step.given,
+        given: step.given && comparedGiven(step.given),
         // A transaction given built is told by its body alone
         ...(step.kind === "prebuilt" && { txHash: step.txHash.toLowerCase() }),
       })),

@@ -1,5 +1,5 @@
 import type { BuiltTxData } from "../builder";
-import type { LinkedPart, TxPart, Utxo } from "../parts/types";
+import type { LinkedPart, SpendPart, TxPart, Utxo } from "../parts/types";
 import type {
   BeforeEntry,
   PlanBefore,
@@ -7,7 +7,7 @@ import type {
   PlanTip,
   StepRecord,
 } from "./core";
-import { isKeyLocked } from "../balance";
+import { spenderOf } from "../payer";
 import {
   atFinalDepth,
   MAX_PAYS,
@@ -604,20 +604,22 @@ export const heldByTaken = <T extends LineInput>(
  * Roots and the input they share with a new step
  * ------------------------------------------------------------------------------------------- */
 
+/** A step built from parts, as the choice of shared inputs reads it */
+export type GuardedStep = {
+  readonly name: string;
+  /** The key the reads of `rootGuards` hold this step's payer's UTxOs under */
+  readonly payer: string;
+  /** It gives its change away, and may spend no UTxO of its payer but those its parts name */
+  readonly givesAway?: boolean;
+  readonly parts: readonly (TxPart | LinkedPart)[];
+};
+
 /**
  * A step given to the new plan, as the choice of shared inputs reads it: one built from parts,
  * with the key of its payer's read; or one given built, by its body
  */
 export type GuardStep =
-  | {
-      readonly name: string;
-      /** The key the reads of `rootGuards` hold this step's payer's UTxOs under */
-      readonly payer: string;
-      /** It gives its change away, and may spend no UTxO of its payer but those its parts name */
-      readonly givesAway?: boolean;
-      readonly parts: readonly (TxPart | LinkedPart)[];
-    }
-  | { readonly name: string; readonly built: RuleBody };
+  GuardedStep | { readonly name: string; readonly built: RuleBody };
 
 /**
  * The out refs parts name: those they spend, read (reference inputs and reference scripts) or
@@ -663,32 +665,47 @@ export type RootGuard = {
   readonly guard?: { readonly utxo: Utxo; readonly step: string };
 };
 
+/** What a shared input takes to be spent, the least first: a signature, a script, one that runs */
+const LOCK_ORDER = { key: 0, native: 1, plutus: 2 } as const;
+
 /**
  * The roots of the open transactions and the input each shares with a step of the new plan.
  *
  * A root is an open transaction that stands on no other open transaction: the steps in their
  * order, then the entries, as `open` gives them. An open transaction a step given built holds
- * byte for byte is that step, and is left out. The guard of a root is the first of its spent
- * inputs, in the order of its body, that a read holds, that a payment key locks, and that no
- * part of another given step names, nor its own step other than by spending it (nor a step
- * given built). It goes into the first given step built from parts whose payer's read holds it;
+ * byte for byte is that step, and is left out. The guard of a root is one of its spent inputs
+ * that a read holds, that its payer can spend, and that no part of another given step names, nor
+ * its own step other than by spending it (nor a step given built). It goes into the first given
+ * step built from parts whose payer's read holds such an input: the steps after it may stand on it,
+ * and it stands on none of them. Of several that step takes one a key locks before one of a native
+ * script, one of a Plutus script last, and of equal ones the first in the order of the root's body;
  * a root with no such input gets none. A step that gives its change away takes the guard of a dead
- * root only when its parts spend it. The choice depends on the roots, the order of their inputs
- * and of the steps alone, never on the order of the reads or of the UTxOs in them.
+ * root only when its parts spend it. The choice depends on the roots, their inputs and the order of
+ * the steps alone, never on the order of the reads or of the UTxOs in them.
  *
  * @param open The open transactions, in the order above
  * @param reads Each payer's UTxOs as the call read them, under the key its steps name
  * @param steps The steps given, in their order
- * @returns The roots with their guards, and the parts to add: one `spend.pubKey({ utxo })` per
- *   out ref, to `step`, for each guard that step's parts do not spend already
+ * @param spendOf The part that spends a UTxO of the step's payer in that step, undefined for one
+ *   it cannot; without it, what a payment key locks
+ * @returns The roots with their guards, and the parts to add: one per out ref, to `step`, for each
+ *   guard that step's parts do not spend already
  */
 export const rootGuards = (
   open: readonly LineInput[],
   reads: ReadonlyMap<string, readonly Utxo[]>,
   steps: readonly GuardStep[],
+  spendOf: (
+    utxo: Utxo,
+    step: GuardedStep,
+  ) => SpendPart | undefined = spenderOf(),
 ): {
   readonly roots: readonly RootGuard[];
-  readonly added: readonly { readonly step: string; readonly utxo: Utxo }[];
+  readonly added: readonly {
+    readonly step: string;
+    readonly utxo: Utxo;
+    readonly part: SpendPart;
+  }[];
 } => {
   const held = new Set(
     steps.flatMap((step) =>
@@ -738,36 +755,48 @@ export const rootGuards = (
   }
 
   const chosen: RootGuard[] = [];
-  const added: { step: string; utxo: Utxo }[] = [];
+  const added: { step: string; utxo: Utxo; part: SpendPart }[] = [];
   for (const root of roots) {
-    let guard: RootGuard["guard"];
-    for (const outRef of root.spends) {
-      const step = steps.find(
-        (each) => !("built" in each) && readOf.get(each.payer)?.has(outRef),
-      );
-      if (step === undefined || "built" in step) continue;
-      const utxo = readOf.get(step.payer)!.get(outRef)!;
-      if (!isKeyLocked(utxo)) continue;
-      const names = namedBy.get(outRef) ?? new Set<string>();
-      const ownSpend = spentBy.get(step.name)?.has(outRef) === true;
-      const free =
-        [...names].every((each) => each === step.name) &&
-        (!names.has(step.name) || ownSpend);
-      // What cannot land asks nothing of the application, which alone may give a UTxO away
-      const mayTake = ownSpend || !(step.givesAway && root.dead);
-      if (!free || !mayTake) continue;
-      guard = { utxo, step: step.name };
-      if (
-        !ownSpend &&
-        !added.some(
-          (each) =>
-            outRefKey(each.utxo.txHash, each.utxo.outputIndex) === outRef,
+    let found:
+      { utxo: Utxo; step: string; part: SpendPart; spent: boolean } | undefined;
+    for (const step of steps) {
+      if (found !== undefined) break;
+      if ("built" in step) continue;
+      for (const outRef of root.spends) {
+        const utxo = readOf.get(step.payer)?.get(outRef);
+        const part = utxo && spendOf(utxo, step);
+        if (
+          part === undefined ||
+          (found !== undefined &&
+            LOCK_ORDER[part.witness.type] >=
+              LOCK_ORDER[found.part.witness.type])
         )
-      )
-        added.push({ step: step.name, utxo });
-      break;
+          continue;
+        const names = namedBy.get(outRef) ?? new Set<string>();
+        const ownSpend = spentBy.get(step.name)?.has(outRef) === true;
+        const free =
+          [...names].every((each) => each === step.name) &&
+          (!names.has(step.name) || ownSpend);
+        // What cannot land asks nothing of the application, which alone may give a UTxO away
+        const mayTake = ownSpend || !(step.givesAway && root.dead);
+        if (free && mayTake)
+          found = { utxo: utxo!, step: step.name, part, spent: ownSpend };
+      }
     }
-    chosen.push({ root, ...(guard !== undefined && { guard }) });
+    if (found === undefined) {
+      chosen.push({ root });
+      continue;
+    }
+    const { utxo, step, part, spent } = found;
+    chosen.push({ root, guard: { utxo, step } });
+    const outRef = outRefKey(utxo.txHash, utxo.outputIndex);
+    if (
+      !spent &&
+      !added.some(
+        (each) => outRefKey(each.utxo.txHash, each.utxo.outputIndex) === outRef,
+      )
+    )
+      added.push({ step, utxo, part });
   }
   return { roots: chosen, added };
 };

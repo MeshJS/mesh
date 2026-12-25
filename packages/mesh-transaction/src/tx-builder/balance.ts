@@ -58,10 +58,23 @@ export type Filtered = {
   readonly last: ReadonlySet<string>;
 };
 
+/** Whether a part runs a Plutus script */
+export const runsPlutus = (part: TxPart) =>
+  "witness" in part && part.witness.type === "plutus";
+
+/** The parts that spend UTxOs of the payer that scripts lock, by the out ref of the UTxO */
+export type Unlocked = ReadonlyMap<string, SpendPart>;
+
+/** Why a UTxO of the payer is left out that it gives the part for, as `pool` counts it */
+export type BarredFor = "timeLocked" | "scriptMissing";
+
 export type BalanceContext = {
   params: Protocol;
   costModels: readonly (readonly number[])[];
-  /** The payer's change address, where change and, by default, the collateral return go */
+  /**
+   * The payer's change address, where change goes and, unless a script locks it, the collateral
+   * return by default
+   */
   changeAddress: string;
   /**
    * UTxOs inputs and collateral may be selected from. Those the parts read are never selected;
@@ -84,6 +97,13 @@ export type BalanceContext = {
   coinSelection?: SelectInputs;
   /** Chooses the collateral in place of the built-in rule, once the scripts are evaluated */
   collateralSelection?: SelectCollateral;
+  /**
+   * How those of `utxos` that scripts lock are spent, by out ref: selected for payment as any
+   * other, and never put up. Without its part here one is not selected
+   */
+  unlocked?: Unlocked;
+  /** Those left out of `unlocked` though the payer gives the part that spends them, by out ref */
+  barred?: ReadonlyMap<string, BarredFor>;
   /** Divides the change; without it, or with `sendAllTo`, all of it is the rest */
   changeSelection?: SelectChange;
   /**
@@ -107,7 +127,7 @@ export type BalanceContext = {
   scriptSizes?: ReadonlyMap<string, number>;
   /**
    * A fee fixed by the caller, used as is: never raised, and judged against the minimum fee
-   * only in a round that is not provisional
+   * only for a transaction whose scripts are all evaluated
    */
   fee?: bigint;
   /** Pools already registered: registering them again takes no deposit */
@@ -116,10 +136,23 @@ export type BalanceContext = {
   extraKeyWitnesses: number;
   serialize: (prototype: AssembledTx["prototype"]) => string;
   /**
-   * Execution units are still placeholders, which overstate the fee and so the collateral it
-   * calls for: collateral that falls short is then put up as it is rather than rejected
+   * The scripts whose execution units are still placeholders. A transaction that runs one is an
+   * estimate: its fee, and so the collateral it calls for, is not known yet, so collateral that
+   * falls short is put up as it is rather than rejected
    */
-  provisional?: boolean;
+  unevaluated?: {
+    /** Whether a script of the parts is among them, which every transaction runs */
+    readonly parts: boolean;
+    /** Those of the payer's UTxOs that may be selected and such scripts lock, by out ref */
+    readonly utxos: ReadonlySet<string>;
+    /** Whether the placeholders of all of them come to what a transaction may use */
+    readonly whole: boolean;
+  };
+  /**
+   * What is let in, and no more, of what is to be taken only when needed; left out: as much as the
+   * transaction needs
+   */
+  letIn?: LetIn;
   /** The transaction is only priced: no collateral is put up but the inputs the parts give */
   withoutCollateral?: boolean;
   /**
@@ -187,6 +220,10 @@ export type Balanced = {
   selected: Utxo[];
   /** The output parts of `parts` that return change to the payer's change address */
   change: readonly OutputPart[];
+  /** Those that hold some of the change, wherever they are */
+  holders: readonly OutputPart[];
+  /** Of these, those `changeSelection` put it in itself */
+  chosen: ReadonlySet<OutputPart>;
   /** The minimum fee of the transaction, with a witness for every key expected to sign */
   minFee: bigint;
   collateral?: BalancedCollateral;
@@ -214,10 +251,17 @@ export const COLLATERAL_INPUT_BYTES = 140;
  */
 const COLLATERAL_SEARCH_LIMIT = 64;
 
-/** The out refs of the outputs the parts read: reference inputs and reference scripts */
-const readByParts = (parts: readonly TxPart[]): Set<string> => {
+/**
+ * The out refs of the outputs the parts read: reference inputs and reference scripts, those of the
+ * parts that spend UTxOs of the payer among them, selected or not. A part left out for this
+ * transaction (`barred`) is not among those: what it would read may pay
+ */
+const readByParts = (
+  parts: readonly TxPart[],
+  unlocked: Unlocked = NO_PARTS,
+): Set<string> => {
   const read = new Set<string>();
-  for (const part of parts) {
+  for (const part of [...parts, ...unlocked.values()]) {
     if (part.kind === "referenceInput") read.add(outRefString(part.input));
     if (!("witness" in part)) continue;
     const { witness } = part;
@@ -231,12 +275,23 @@ const readByParts = (parts: readonly TxPart[]): Set<string> => {
 };
 
 /** Whether a UTxO is locked by a key: a key payment credential, or a Byron address */
-export const isKeyLocked = (utxo: Utxo) => {
+export const isKeyLocked = (utxo: Pick<Utxo, "address">) => {
   const address = Address.fromString(utxo.address);
   if (!address) return false;
   if (address.asByron()) return true;
   return address.getProps().paymentPart?.type === CredentialType.KeyHash;
 };
+
+const NO_KEYS: ReadonlySet<string> = new Set();
+
+const NO_PARTS: Unlocked = new Map();
+
+/**
+ * Whether a UTxO of the payer may be selected for a use: any that a key locks, and to pay also one
+ * that a script locks, given with what spends it
+ */
+const canBeSpent = (utxo: Utxo, use: SelectionUse, unlocked = NO_PARTS) =>
+  isKeyLocked(utxo) || (use === "payment" && unlocked.has(utxoKey(utxo)));
 
 /** Whose signature a key-locked UTxO takes: the hash of its payment key, or its Byron address */
 const signerOf = (utxo: Utxo): string => {
@@ -260,27 +315,38 @@ const byOutRef = (a: Utxo, b: Utxo) =>
   );
 
 /**
- * The payer's UTxOs selection may take for payment: key-locked, not spent or read by a part, and
- * not refused by the filter; with the count of the others, each by its first reason. One a
- * collateral part puts up is taken as any other: the payer leaves it out, or the filter refuses
- * it, to keep it unspent.
+ * The payer's UTxOs selection may take for payment: locked by a key, or by a script and given with
+ * what spends them, not spent or read by a part, and not refused by the filter; with the count of
+ * the others, each by its first reason. One a collateral part puts up is taken as any other: the
+ * payer leaves it out, or the filter refuses it, to keep it unspent.
  */
 export const paymentPool = (
   parts: readonly TxPart[],
   utxos: readonly Utxo[],
-  refused: ReadonlySet<string> = new Set(),
-  spentByAfter = 0,
+  {
+    refused = NO_KEYS,
+    spentByAfter = 0,
+    unlocked,
+    barred,
+  }: {
+    refused?: ReadonlySet<string>;
+    spentByAfter?: number;
+    unlocked?: Unlocked;
+    barred?: ReadonlyMap<string, BarredFor>;
+  } = {},
 ): { pool: Utxo[]; counts: InsufficientFundsDetails["pool"] } => {
   const spent = new Set(
     parts.flatMap((p) => (p.kind === "spend" ? [utxoKey(p.utxo!)] : [])),
   );
-  const read = readByParts(parts);
+  const read = readByParts(parts, unlocked);
   const pool: Utxo[] = [];
   const counts: InsufficientFundsDetails["pool"] = {
     // Those spent by `after` were given too, and are counted by that reason
     given: utxos.length + spentByAfter,
     selectable: 0,
     scriptLocked: 0,
+    timeLocked: 0,
+    scriptMissing: 0,
     excludedByFilter: 0,
     readByParts: 0,
     spentByAfter,
@@ -289,7 +355,9 @@ export const paymentPool = (
     const key = utxoKey(utxo);
     // Already an input: only given
     if (spent.has(key)) continue;
-    if (!isKeyLocked(utxo)) counts.scriptLocked++;
+    const reason = barred?.get(key);
+    if (reason !== undefined) counts[reason]++;
+    else if (!canBeSpent(utxo, "payment", unlocked)) counts.scriptLocked++;
     else if (read.has(key)) counts.readByParts++;
     else if (refused.has(key)) counts.excludedByFilter++;
     else pool.push(utxo);
@@ -406,22 +474,23 @@ export const answerOf = (
 };
 
 /**
- * What a filter answers for one use, asking it once about each UTxO it could let be selected:
- * key-locked and not read by a part, those collateral parts put up among them. What the filter
- * throws is not caught.
+ * What a filter answers for one use, asking it once about each UTxO it could let be selected: one
+ * that may be for that use and no part reads, those collateral parts put up among them. What the
+ * filter throws is not caught.
  */
 export const filteredBy = (
   canSelect: CanSelect,
   parts: readonly TxPart[],
   utxos: readonly Utxo[],
   use: SelectionUse,
+  unlocked?: Unlocked,
 ): Filtered => {
-  const read = readByParts(parts);
+  const read = readByParts(parts, unlocked);
   const refused = new Set<string>();
   const last = new Set<string>();
   for (const utxo of utxos) {
     const key = utxoKey(utxo);
-    if (!isKeyLocked(utxo) || read.has(key)) continue;
+    if (!canBeSpent(utxo, use, unlocked) || read.has(key)) continue;
     const answer = answerOf(canSelect, utxo, use);
     if (answer === false) refused.add(key);
     else if (answer === "last") last.add(key);
@@ -545,6 +614,8 @@ const spendPart = (utxo: Utxo): SpendPart => ({
 const NO_CHANGE: PlacedChange = {
   replaced: new Map(),
   created: [],
+  holders: [],
+  chosen: new Set(),
   own: [],
   optional: [],
 };
@@ -570,11 +641,18 @@ type LastUtxos = {
   readonly collateral: boolean;
 };
 
-const NO_KEYS: ReadonlySet<string> = new Set();
-
 /** Whether a transaction has this part only when it cannot be made without it */
-const isWhenNeeded = (part: TxPart): part is WithdrawalPart =>
+export const isWhenNeeded = (part: TxPart): part is WithdrawalPart =>
   part.kind === "withdrawal" && part.when === "needed";
+
+/** Whether a transaction with these inputs selected runs a script that is not evaluated yet */
+const isEstimate = (
+  { unevaluated }: BalanceContext,
+  inputs: readonly Utxo[],
+): boolean =>
+  unevaluated !== undefined &&
+  (unevaluated.parts ||
+    inputs.some((utxo) => unevaluated.utxos.has(utxoKey(utxo))));
 
 /** Whether a part is an output that takes all the change to another address than the payer's */
 export const goesElsewhere = (
@@ -585,17 +663,30 @@ export const goesElsewhere = (
   part.change === true &&
   part.output.address !== changeAddress;
 
-/** What a try to balance leaves out, or takes last, of what is only taken when needed */
-type Attempt = {
+/** What is let in of what is to be taken only when needed */
+export type LetIn = {
   readonly last: LastUtxos;
-  /** The withdrawals it leaves out */
+  /** The withdrawals left out */
   readonly without: ReadonlySet<TxPart>;
+};
+
+/** Nothing of it, as every transaction is tried at first */
+export const nothingLetIn = (parts: readonly TxPart[]): LetIn => ({
+  last: { payment: "none", collateral: false },
+  without: new Set(parts.filter(isWhenNeeded)),
+});
+
+/** What a try to balance takes of the payer */
+type Attempt = LetIn & {
   /** The payer's UTxOs kept from paying for the collateral, as out refs */
   readonly kept?: ReadonlySet<string>;
 };
 
+/** By an INSUFFICIENT_COLLATERAL error of a round, the inputs selected in it */
+const uncoveredWith = new WeakMap<object, readonly Utxo[]>();
+
 /** Whether an error says `collateralSelection` put up more UTxOs than a transaction takes */
-const isTooManyPutUp = (error: unknown): boolean =>
+export const isTooManyPutUp = (error: unknown): boolean =>
   TxBuildError.is(error, "INVALID_SELECTION") &&
   error.details.reason === "tooManyCollateral";
 
@@ -657,9 +748,14 @@ const isLack = (error: unknown): boolean =>
 const isOversized = (error: unknown): boolean =>
   (oversizedRoundOf(error)?.selected.length ?? 0) > 0;
 
-/** The same of a transaction or of a value in it: other inputs may bring fewer tokens */
+/**
+ * The same of a transaction, of a value in it, or of the units of its scripts: other inputs may
+ * bring fewer tokens, or run fewer scripts
+ */
 const isTooLarge = (error: unknown): boolean =>
-  isOversized(error) || TxBuildError.is(error, "VALUE_TOO_LARGE");
+  isOversized(error) ||
+  TxBuildError.is(error, "VALUE_TOO_LARGE") ||
+  TxBuildError.is(error, "EXUNITS_EXCEEDED");
 
 /** Whether a redeemer asks for an input the transaction does not spend, and that is none of these */
 const asksForOther = (error: unknown, kept: readonly string[]): boolean =>
@@ -677,6 +773,35 @@ const refusesTry = (error: unknown): boolean =>
   (TxBuildError.is(error, "INVALID_REDEEMER") &&
     error.details.reason === "notAnInput");
 
+/** Whether a Plutus script locks one of these inputs selected */
+const plutusSelected = (
+  { unlocked }: BalanceContext,
+  inputs: readonly Utxo[],
+): boolean =>
+  inputs.some(
+    (utxo) => unlocked?.get(utxoKey(utxo))?.witness.type === "plutus",
+  );
+
+/**
+ * One try to balance, refused too when the scripts of the inputs it selected take the transaction
+ * past the units one may use
+ */
+const balanceOnce = (
+  parts: readonly TxPart[],
+  ctx: BalanceContext,
+  attempt: Attempt,
+): Balanced => {
+  const balanced = balanceWith(parts, ctx, attempt);
+  const { selected, assembled } = balanced;
+  // The units of scripts not evaluated yet say nothing of the limits
+  const beyond =
+    plutusSelected(ctx, selected) && !isEstimate(ctx, selected)
+      ? tooManyUnits(assembled, ctx.params)
+      : undefined;
+  if (beyond !== undefined) throw beyond;
+  return balanced;
+};
+
 /**
  * One try to balance, and when `collateralSelection` puts up nothing beside the inputs selected,
  * the same with what it would put up kept from paying, one answer after another. When none does,
@@ -691,7 +816,7 @@ const balanceApart = (
   onRefused: (error: unknown) => void,
 ): Balanced => {
   try {
-    return balanceWith(parts, ctx, attempt);
+    return balanceOnce(parts, ctx, attempt);
   } catch (error) {
     const alone = wouldPutUp.get(error as object);
     // A sweep spends every UTxO: none is kept
@@ -724,7 +849,7 @@ const balanceApart = (
           ...kept.map((key) => askedWithout([key])),
         );
       try {
-        return balanceWith(parts, ctx, { ...attempt, kept: new Set(kept) });
+        return balanceOnce(parts, ctx, { ...attempt, kept: new Set(kept) });
       } catch (again) {
         if (!refusesTry(again)) throw again;
         if (
@@ -749,29 +874,31 @@ const balanceApart = (
  * what fails without it, in this order: for collateral the UTxOs a filter answered `"last"` for,
  * when the others do not cover it or the transaction is too large; the withdrawals marked so, one
  * after another; and for payment those UTxOs, after the others when the funds are short, and as any
- * other when that does not do, when the transaction, or a value in it, is too large, or when those
- * selected still leave `collateralSelection` nothing to put up, or only more than a transaction
- * takes. A try with something let in may be refused for what the application gives: the next goes on
- * for what the tries before it lacked. No such withdrawal is let in while an output with
- * `change: true` is at another address than the payer's: as no UTxO of the payer is selected then,
- * what the parts name pays by itself.
+ * other when that does not do, or when those selected do not: the transaction, or a value in it, is
+ * too large so, its scripts take more than one may use, there is no collateral for what a script
+ * that locks one of them takes, or they still leave `collateralSelection` nothing to put up, or only
+ * more than a transaction takes. A try with something let in may be refused for what the application
+ * gives: the next goes on for what the tries before it lacked. No such withdrawal is let in while an
+ * output with `change: true` is at another address than the payer's: as no UTxO of the payer is
+ * selected then, what the parts name pays by itself.
+ * @returns with it what it let in
  */
 export const balance = (
   parts: readonly TxPart[],
   ctx: BalanceContext,
-): Balanced => {
+): Balanced & { letIn: LetIn } => {
   const { payment, collateral } = ctx.filtered ?? {
     payment: NOTHING_FILTERED,
     collateral: NOTHING_FILTERED,
   };
-  const whenNeeded = parts.filter(isWhenNeeded);
-  /** Those that may be let in: of accounts that hold something */
-  const letIn = parts.some((part) => goesElsewhere(part, ctx.changeAddress))
+  const nothing = nothingLetIn(parts);
+  let { last, without } = ctx.letIn ?? nothing;
+  /** The withdrawals that may be let in: of accounts that hold something */
+  const withdrawals = parts.some((part) =>
+    goesElsewhere(part, ctx.changeAddress),
+  )
     ? []
-    : whenNeeded.filter((part) => BigInt(part.amount!) > 0n);
-  let last: LastUtxos = { payment: "none", collateral: false };
-  /** The withdrawals left out so far */
-  let without = new Set<TxPart>(whenNeeded);
+    : parts.filter(isWhenNeeded).filter((part) => BigInt(part.amount!) > 0n);
   // What to let in next follows from all the tries so far, not from the last alone:
   /** Whether one lacked the funds, or left `collateralSelection` nothing that does */
   let short = false;
@@ -787,7 +914,7 @@ export const balance = (
   let consolidable: unknown;
   /** The same of a try with an answer kept from paying */
   let consolidableApart: unknown;
-  /** The first other error of size */
+  /** The first other error of size, or of units */
   let tooLarge: unknown;
   /**
    * The first refusal of what the application gives, by a try with an answer kept from paying, or
@@ -798,20 +925,27 @@ export const balance = (
   let lack: unknown;
   for (;;) {
     try {
-      return balanceApart(parts, ctx, { last, without }, (error) => {
+      const balanced = balanceApart(parts, ctx, { last, without }, (error) => {
         if (isConsolidable(error)) consolidableApart ??= error;
         else refused ??= error;
       });
+      return { ...balanced, letIn: { last, without } };
     } catch (error) {
-      // What other inputs or collateral cannot help is told as it is
-      if (!refusesTry(error)) throw error;
+      // What other inputs or collateral cannot help is told as it is, and so is any error when what
+      // to let in is given
+      if (ctx.letIn || !refusesTry(error)) throw error;
       // The inputs took what collateralSelection would put up, or it puts up too many of those they
       // leave: more to pay with may spare it
       const tookAll =
         ctx.sendAllTo === undefined &&
         (wouldPutUp.has(error as object) || isTooManyPutUp(error));
       short ||= TxBuildError.is(error, "INSUFFICIENT_FUNDS") || tookAll;
-      others ||= isTooLarge(error) || tookAll || last.payment === "after";
+      others ||=
+        isTooLarge(error) ||
+        tookAll ||
+        last.payment === "after" ||
+        // Others may do without the collateral their scripts call for
+        plutusSelected(ctx, uncoveredWith.get(error as object) ?? []);
       lacked ||= isLack(error);
       /** Whether the UTxOs to take last may be put up next, as the others did not do */
       const putUpNext =
@@ -820,7 +954,7 @@ export const balance = (
         (isLack(error) || TxBuildError.is(error, "TX_TOO_LARGE"));
       if (isConsolidable(error)) consolidable ??= error;
       else if (isTooLarge(error)) tooLarge ??= error;
-      else if (isLack(error)) {
+      else if (isNoCollateral(error)) {
         if (!putUpNext) lack ??= error;
       } else if (
         TxBuildError.is(error, "FEE_TOO_LOW") ||
@@ -829,7 +963,9 @@ export const balance = (
         refused ??= error;
 
       const withdrawal =
-        short || others ? letIn.find((part) => without.has(part)) : undefined;
+        short || others
+          ? withdrawals.find((part) => without.has(part))
+          : undefined;
       /** How the UTxOs to take last may pay next, if they do not already */
       const next =
         payment.last.size === 0 || ctx.sendAllTo !== undefined
@@ -842,12 +978,12 @@ export const balance = (
       if (putUpNext) last = { ...last, collateral: true };
       // Other inputs may do without the collateral the UTxOs to take last were let in for
       else if (withdrawal) {
-        without.delete(withdrawal);
+        without = new Set([...without].filter((part) => part !== withdrawal));
         last = { ...last, collateral: false };
       } else if (next) {
         last = { payment: next, collateral: false };
         // The withdrawals did not do: these UTxOs may do without them
-        without = new Set(whenNeeded);
+        without = nothing.without;
       } else {
         const told =
           consolidable ??
@@ -880,9 +1016,7 @@ const balanceWith = (
   const { params } = ctx;
   const parts = all.filter((part) => !without.has(part));
   const { maxTxSize, maxCollateralInputs: maxCollateral } = params;
-  const runsPlutus = parts.some(
-    (p) => "witness" in p && p.witness.type === "plutus",
-  );
+  const partsRunPlutus = parts.some(runsPlutus);
   const givenCollateral = parts.filter(
     (p): p is CollateralPart => p.kind === "collateral",
   );
@@ -926,7 +1060,7 @@ const balanceWith = (
   const spent = new Set(
     parts.flatMap((p) => (p.kind === "spend" ? [utxoKey(p.utxo!)] : [])),
   );
-  const read = readByParts(parts);
+  const read = readByParts(parts, ctx.unlocked);
   const filtered = ctx.filtered;
   const forPayment = filtered?.payment ?? NOTHING_FILTERED;
   const forCollateral = filtered?.collateral ?? NOTHING_FILTERED;
@@ -954,7 +1088,9 @@ const balanceWith = (
     : parts.some(isWhenNeeded)
       ? "rewards were withdrawn because they were needed"
       : undefined;
-  const feeIsEstimate = ctx.provisional === true && ctx.fee === undefined;
+  /** Whether the fee of a transaction with these inputs selected is one of placeholder units */
+  const feeIsEstimate = (inputs: readonly Utxo[]) =>
+    ctx.fee === undefined && isEstimate(ctx, inputs);
   const changes = changeMaker({
     outputs: outputParts,
     params,
@@ -977,26 +1113,29 @@ const balanceWith = (
           .sort(byOutRef),
         round,
         fee,
-        feeIsEstimate,
+        feeIsEstimate: feeIsEstimate(selected),
         params: selectionParams(),
       };
     },
     check: (part) => ctx.checkOutput?.(part),
   });
   // The UTxOs selection may take, and why the others may not, each counted once
-  const { pool: selectable, counts } = paymentPool(
-    parts,
-    ctx.utxos,
+  const { pool: selectable, counts } = paymentPool(parts, ctx.utxos, {
     // A sweep spends every UTxO that may be spent
-    new Set([
+    refused: new Set([
       ...keptOut(
         forPayment,
         last.payment !== "none" || ctx.sendAllTo !== undefined,
       ),
       ...kept,
     ]),
-    ctx.spentByAfter,
-  );
+    ...(ctx.spentByAfter !== undefined && { spentByAfter: ctx.spentByAfter }),
+    ...(ctx.unlocked && { unlocked: ctx.unlocked }),
+    ...(ctx.barred && { barred: ctx.barred }),
+  });
+  /** The part that spends an input selected: the one its script takes, or a key's */
+  const spendOf = (utxo: Utxo): SpendPart =>
+    ctx.unlocked?.get(utxoKey(utxo)) ?? spendPart(utxo);
   // Change that goes to another address than the payer's is of the inputs the parts name: nothing
   // of the payer is added to it
   const pool = changes.elsewhere ? [] : selectable;
@@ -1004,6 +1143,12 @@ const balanceWith = (
   /** Whether a UTxO is taken only after the others */
   const isLate = (utxo: Utxo) =>
     last.payment === "after" && forPayment.last.has(utxoKey(utxo));
+  /**
+   * What locks a UTxO, by what it takes to spend one: a key's signature, a native script beside
+   * those, or a Plutus script, which is run, and needs collateral
+   */
+  const lockOf = (utxo: Utxo) =>
+    ({ key: 0, native: 1, plutus: 2 })[spendOf(utxo).witness.type];
   const selected: Utxo[] = [];
   const selectedKeys = new Set<string>();
   const select = (utxo: Utxo) => {
@@ -1031,7 +1176,7 @@ const balanceWith = (
       ...core.map((part) =>
         part.kind === "output" ? (placed.replaced.get(index++) ?? part) : part,
       ),
-      ...inputs.map(spendPart),
+      ...inputs.map(spendOf),
       ...placed.created,
       ...(collateral ? collateralParts(collateral) : []),
     ];
@@ -1094,15 +1239,32 @@ const balanceWith = (
 
   /**
    * The bytes a transaction with wishes has to lose: those over the size allowed, or those a given
-   * fee does not pay for; none when it is fine, or while its scripts have only placeholder units
+   * fee does not pay for; none when it is fine, or while a script of it has placeholder units
    */
-  const excessOf = (size: number, minFee: () => bigint): number => {
+  const excessOf = (
+    size: number,
+    minFee: () => bigint,
+    inputs: readonly Utxo[],
+  ): number => {
     if (size > maxTxSize) return size - maxTxSize;
-    if (ctx.fee === undefined || ctx.provisional) return 0;
+    if (ctx.fee === undefined || isEstimate(ctx, inputs)) return 0;
     const unpaid = minFee() - ctx.fee;
     return unpaid <= 0n
       ? 0
       : Math.ceil(Number(unpaid) / Math.max(params.minFeeA, 1));
+  };
+
+  /**
+   * Whether the placeholder units of a transaction with these inputs selected are as many as one
+   * may use, which makes its fee an upper bound
+   */
+  const isHighest = (inputs: readonly Utxo[]): boolean => {
+    const { whole, parts, utxos } = ctx.unevaluated!;
+    return (
+      whole &&
+      (parts ||
+        inputs.filter((utxo) => utxos.has(utxoKey(utxo))).length === utxos.size)
+    );
   };
 
   /** What the parts bring in and every selectable UTxO holds, selected or not */
@@ -1188,6 +1350,8 @@ const balanceWith = (
   const insufficient = (unit: string, unanswered?: Value): never => {
     const quantity = (value: Value) =>
       unit === "lovelace" ? value.coin : (value.assets.get(unit) ?? 0n);
+    /** The inputs selected in the transaction the details are of */
+    const priced = unanswered ? selected : pool;
     const available = quantity(unanswered ? held() : everything());
     const produced = quantity(flow.produced);
     let estimated: { feeEstimate?: bigint; changeMinimum?: bigint } = {};
@@ -1247,12 +1411,29 @@ const balanceWith = (
       ...(reason === "noUtxos"
         ? [
             counts.spentByAfter > 0
-              ? `the transactions given in after spend every UTxO of the payer ${ctx.changeAddress}, and leave it no change`
+              ? `the transactions before this one, given in after or steps of the plan, spend every UTxO of the payer ${ctx.changeAddress}, and no change of theirs can be selected; a payer given as a list may need to be read anew`
               : `no UTxOs are given for the payer ${ctx.changeAddress}; a provider may answer a failed request with an empty list`,
           ]
         : []),
-      ...(unit === "lovelace" && ctx.provisional && ctx.fee === undefined
-        ? ["the fee is an upper bound, taken before the scripts were evaluated"]
+      ...(counts.scriptLocked > 0
+        ? [
+            `${counts.scriptLocked} of the payer's UTxOs that scripts lock are left out: one is selected when the payer's utxos give the part that spends it, spend.native or spend.plutus`,
+          ]
+        : []),
+      ...(counts.timeLocked > 0
+        ? [
+            `${counts.timeLocked} of the payer's UTxOs are left out because their native scripts do not hold in the transaction's validity interval, whoever signs: a time lock takes a validity part, validity({ from, until }), that meets it`,
+          ]
+        : []),
+      ...(counts.scriptMissing > 0
+        ? [
+            `${counts.scriptMissing} of the payer's UTxOs are left out because the output their parts read the script from is not there for this transaction: one given in after, or another step of the plan, spends it, or only a later step makes it`,
+          ]
+        : []),
+      ...(unit === "lovelace" && feeIsEstimate(priced)
+        ? [
+            `the fee is ${isHighest(priced) ? "an upper bound" : "an estimate"}, taken before the scripts were evaluated`,
+          ]
         : []),
     ];
     throw new TxBuildError("INSUFFICIENT_FUNDS", [what, ...notes].join("; "), {
@@ -1383,7 +1564,8 @@ const balanceWith = (
         at,
         true,
       );
-      const excess = placed.optional.length > 0 ? excessOf(size, minFee) : 0;
+      const excess =
+        placed.optional.length > 0 ? excessOf(size, minFee, inputs) : 0;
       if (excess > 0) {
         before = fewerWishes(placed.optional, excess);
         continue;
@@ -1395,7 +1577,7 @@ const balanceWith = (
         continue;
       }
       const again =
-        required < at && need === undefined && fits && !ctx.provisional
+        required < at && need === undefined && fits && !isEstimate(ctx, inputs)
           ? lowered(
               {
                 all,
@@ -1456,7 +1638,7 @@ const balanceWith = (
         ),
       round,
       fee,
-      feeIsEstimate,
+      feeIsEstimate: feeIsEstimate(selected),
       params: selectionParams(),
     });
     const picked = candidatesOf(answer, byKey, "its answer");
@@ -1466,7 +1648,8 @@ const balanceWith = (
 
   /**
    * Selects inputs covering a shortfall: with the caller's function when there is one, else
-   * each token from its largest holders, then lovelace; UTxOs to take last after the others
+   * each token from its largest holders, then lovelace; what a script locks after what a key does,
+   * what holds a reference script after both, and UTxOs to take last after the others
    */
   const selectFor = (
     shortfall: Value,
@@ -1490,6 +1673,10 @@ const balanceWith = (
         .sort((a, b) => {
           const byTurn = Number(isLate(a)) - Number(isLate(b));
           if (byTurn !== 0) return byTurn;
+          const byScript = Number(!!a.script) - Number(!!b.script);
+          if (byScript !== 0) return byScript;
+          const byLock = lockOf(a) - lockOf(b);
+          if (byLock !== 0) return byLock;
           const diff = quantity(b) - quantity(a);
           return diff !== 0n ? (diff > 0n ? 1 : -1) : 0;
         });
@@ -1502,10 +1689,12 @@ const balanceWith = (
     }
     let missing = shortfall.coin - added.coin;
     if (missing <= 0n) return;
-    // Lovelace from plain UTxOs first: tokens and reference scripts cost more to carry along
+    // Lovelace from plain UTxOs first: tokens and reference scripts cost more to carry along, and
+    // what a script locks costs more to spend
     const rank = (u: Utxo) =>
-      (isLate(u) ? 4 : 0) +
-      (u.script ? 2 : 0) +
+      (isLate(u) ? 12 : 0) +
+      (u.script ? 6 : 0) +
+      lockOf(u) * 2 +
       (Object.keys(u.value).length > 1 ? 1 : 0);
     const candidates = pool
       .filter((u) => !selectedKeys.has(utxoKey(u)))
@@ -1523,7 +1712,12 @@ const balanceWith = (
     if (missing > 0n) insufficient("lovelace");
   };
 
-  const needsCollateral = runsPlutus || givenCollateral.length > 0;
+  /** Whether a transaction with these inputs selected puts up collateral */
+  const putsUp = (inputs: Iterable<SpendPart>) =>
+    partsRunPlutus ||
+    givenCollateral.length > 0 ||
+    Array.from(inputs).some(runsPlutus);
+  const mayPutUp = putsUp((ctx.unlocked ?? NO_PARTS).values());
   const notCollateral = keptOut(forCollateral, last.collateral);
   // Without a return UTxOs holding tokens are left out, and counted for the error's advice
   const collateralSource =
@@ -1538,28 +1732,40 @@ const balanceWith = (
     (u) => withReturn || lovelaceOnly(u),
   );
   const given = givenCollateral.map((p) => p.utxo!);
+  const changeToKey = isKeyLocked({ address: ctx.changeAddress });
+  /**
+   * Where the rest of collateral inputs goes: where the parts say, else with the change. A return
+   * has no datum, and a script may never let go of an output without one: when a script locks the
+   * change address, the rest goes back to the address of the first input
+   */
+  const returnTo = (inputs: readonly Utxo[]): string =>
+    givenReturn?.address ??
+    (changeToKey ? undefined : inputs[0]?.address) ??
+    ctx.changeAddress;
   const terms = (fee: bigint): CollateralTerms => ({
     minimum: (fee * BigInt(params.collateralPercent) + 99n) / 100n,
     ...(givenReturn?.totalCollateral !== undefined && {
       stated: BigInt(givenReturn.totalCollateral),
     }),
-    ...(withReturn && {
-      returnTo: givenReturn?.address ?? ctx.changeAddress,
-    }),
+    ...(withReturn && { returnTo }),
     coinsPerUtxoSize: params.coinsPerUtxoSize,
   });
   /**
-   * `collateralSelection`, once the scripts are evaluated: until then the need is overstated many
-   * times over. Given inputs used as they are, or as many as a transaction takes, leave it nothing
-   * to choose
+   * `collateralSelection`; not when given inputs, used as they are or as many as a transaction
+   * takes, leave it nothing to choose
    */
   const selectCollateral =
-    needsCollateral &&
-    !ctx.provisional &&
+    mayPutUp &&
     given.length < maxCollateral &&
     (given.length === 0 || ctx.topUpCollateral !== false)
       ? ctx.collateralSelection
       : undefined;
+  /**
+   * Whether it is asked about a transaction with these inputs selected: once the scripts of that
+   * are evaluated, as until then the need may be overstated many times over
+   */
+  const asksSelector = (inputs: readonly Utxo[]) =>
+    selectCollateral !== undefined && !isEstimate(ctx, inputs);
   const collateralByKey = new Map(
     [...collateralPool].sort(byOutRef).map((u) => [utxoKey(u), u]),
   );
@@ -1596,7 +1802,7 @@ const balanceWith = (
     inputs: readonly Utxo[],
     without: ReadonlySet<string> = NO_KEYS,
   ): BalancedCollateral | undefined => {
-    if (!selectCollateral) return undefined;
+    if (!asksSelector(inputs)) return undefined;
     const asked = terms(fee);
     // A stated total below the minimum: no choice makes up for it, and the built-in rule refuses it
     if (requiredBy(asked) < asked.minimum) return undefined;
@@ -1644,7 +1850,7 @@ const balanceWith = (
   };
   /** Whose signature each UTxO collateral is chosen from takes */
   const signerOfCollateral = new Map(
-    needsCollateral ? collateralPool.map((u) => [u, signerOf(u)]) : [],
+    mayPutUp ? collateralPool.map((u) => [u, signerOf(u)]) : [],
   );
   const collateralSigners = new Set(signerOfCollateral.values());
   /** Of those, the ones that sign a transaction with these inputs selected whatever is put up */
@@ -1654,7 +1860,7 @@ const balanceWith = (
     const { keyHashes, byronAddresses } = pricedSigners([
       ...core,
       ...givenCollateral,
-      ...inputs.map(spendPart),
+      ...inputs.map(spendOf),
     ]);
     return new Set(
       Array.from(collateralSigners).filter(
@@ -1727,13 +1933,13 @@ const balanceWith = (
       ...measured(inputs, placed, fee, collateral),
       collateral,
     });
-    if (!needsCollateral) return withCollateral(undefined);
-    if (selectCollateral && fee === 0n && ctx.fee === undefined) {
+    if (!putsUp(inputs.map(spendOf))) return withCollateral(undefined);
+    if (asksSelector(inputs) && fee === 0n && ctx.fee === undefined) {
       const alone = withCollateral(givenAlone());
       if (alone.minFee() > 0n) return alone;
     }
     return withCollateral(
-      putUpCollateral(fee, inputs, asked || ctx.provisional === true),
+      putUpCollateral(fee, inputs, asked || isEstimate(ctx, inputs)),
     );
   };
 
@@ -1761,7 +1967,7 @@ const balanceWith = (
       ? [
           {
             kind: "collateralReturn" as const,
-            address: givenReturn?.address ?? ctx.changeAddress,
+            address: returnTo(collateral.inputs),
             totalCollateral: collateral.total.toString(),
             ...(givenReturn?.label !== undefined && {
               label: givenReturn.label,
@@ -1912,7 +2118,8 @@ const balanceWith = (
     if (change.optional.length > 0) beforeWishes ??= { fee, raised };
     const { all, size, minFee, collateral } = priced(selected, change, fee);
     ctx.onRound?.({ round, fee, size, selected: selected.length });
-    const excess = change.optional.length > 0 ? excessOf(size, minFee) : 0;
+    const excess =
+      change.optional.length > 0 ? excessOf(size, minFee, selected) : 0;
     if (excess > 0) {
       wishesBefore = fewerWishes(change.optional, excess);
       return undefined;
@@ -1940,9 +2147,10 @@ const balanceWith = (
       throw tooLarge;
     }
     const required = minFee();
-    // A given fee is never raised. A provisional round's units overstate the minimum, so the
-    // fee is judged only once they are real
-    if (ctx.fee !== undefined && !ctx.provisional && required > ctx.fee)
+    const estimated = isEstimate(ctx, selected);
+    // A given fee is never raised. Placeholder units may overstate the minimum, so the fee is
+    // judged only once they are real
+    if (ctx.fee !== undefined && !estimated && required > ctx.fee)
       throw new TxBuildError(
         "FEE_TOO_LOW",
         `the fee ${ctx.fee} is below the transaction's minimum fee ${required}`,
@@ -1959,9 +2167,9 @@ const balanceWith = (
       };
       // The rounds only raise the fee, so a round that made the transaction smaller (collateral
       // put up without a return, say) leaves it above the minimum: it is priced once more at
-      // that minimum. A provisional round's fee is an upper bound, and a given fee stays
+      // that minimum. An estimate is made again anyway, and a given fee stays
       const final =
-        ctx.fee === undefined && !ctx.provisional && required < fee
+        ctx.fee === undefined && !estimated && required < fee
           ? (lowered(settled, selected, rest, round) ?? settled)
           : settled;
       return {
@@ -1974,6 +2182,8 @@ const balanceWith = (
         selected,
         // What goes to another address is not the payer's change
         change: final.change.own,
+        holders: final.change.holders,
+        chosen: final.change.chosen,
         minFee: final.minFee,
         ...(final.collateral && { collateral: final.collateral }),
       };
@@ -1988,6 +2198,8 @@ const balanceWith = (
       const balanced = settle(round);
       if (balanced) return balanced;
     } catch (error) {
+      if (TxBuildError.is(error, "INSUFFICIENT_COLLATERAL"))
+        uncoveredWith.set(error, selected);
       // What fails once a wish was made is tried without any
       if (!dropWishes()) throw error;
     }
@@ -2087,6 +2299,24 @@ export const totalExUnits = (assembled: AssembledTx) =>
     { mem: 0n, steps: 0n },
   );
 
+/**
+ * The error for scripts that need more units than a transaction may use; undefined when they fit
+ */
+export const tooManyUnits = (
+  assembled: AssembledTx,
+  params: Protocol,
+): TxBuildError<"EXUNITS_EXCEEDED"> | undefined => {
+  const total = totalExUnits(assembled);
+  return total.mem > BigInt(params.maxTxExMem) ||
+    total.steps > BigInt(params.maxTxExSteps)
+    ? new TxBuildError(
+        "EXUNITS_EXCEEDED",
+        `the scripts need ${total.mem} memory and ${total.steps} steps, more than the ${params.maxTxExMem} and ${params.maxTxExSteps} a transaction may use`,
+        { details: total },
+      )
+    : undefined;
+};
+
 const lovelaceIn = (inputs: readonly Utxo[]) =>
   inputs.reduce((total, u) => total + u.value.lovelace, 0n);
 
@@ -2096,8 +2326,8 @@ type CollateralTerms = {
   readonly minimum: bigint;
   /** The total a collateral return part states: nothing beyond it is forfeited */
   readonly stated?: bigint;
-  /** Where the rest goes back; without it all of the lovelace of the inputs is at stake */
-  readonly returnTo?: string;
+  /** Where the rest of the inputs goes back; without it all of their lovelace is at stake */
+  readonly returnTo?: (inputs: readonly Utxo[]) => string;
   readonly coinsPerUtxoSize: number;
 };
 
@@ -2108,7 +2338,7 @@ const returnOf = (
   inputs: readonly Utxo[],
   terms: CollateralTerms,
 ): TransactionOutputPrototype => ({
-  address: terms.returnTo!,
+  address: terms.returnTo!(inputs),
   amount: toValuePrototype(
     subtractValues(
       addValues(...inputs.map((u) => valueOf(u.value))),
