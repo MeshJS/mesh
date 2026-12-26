@@ -95,8 +95,10 @@ network, parameters and cost models it builds on, as data: `new TxBuilder({ ...s
 on them without reading; it throws `MISSING_PARAMETER` when there are no cost models),
 `slotAt(time)` and `timeAt(slot)` on its slot clock, `scriptAddress(script, stake?)` and
 `rewardAddress(credential)` on its network, `restore(json)`,
-`fromCbor(txCbor, { knownUtxos?, blind? })`, `readPayer(payer)`, and its options as read-only
-fields (`builder.params` and `builder.costModels` are what was given, never what was read).
+`fromCbor(txCbor, { knownUtxos?, blind? })`, `readPayer(payer)`, `toJSON()` and
+`TxBuilder.fromJSON(json, options)` ([The builder as JSON](#the-builder-as-json)), and its
+options as read-only fields (`builder.params` and `builder.costModels` are what was given, never
+what was read).
 `build()` returns a `BuiltTx`, `fromCbor(txCbor)` makes one of a transaction that exists only as
 CBOR (`{ blind: true }`: a `BlindTx` of its bytes alone), and `restore(json)` brings one back from
 its JSON; see [The path without a lifecycle](#the-path-without-a-lifecycle).
@@ -137,6 +139,64 @@ A part of a kind a transaction holds once (a validity interval, a collateral ret
 ...) given both among the held parts and in the call is `DUPLICATE_PART`, as within one list: the
 part passed does not replace the held one. `.add()` throws `INVALID_OPTION` at once for an entry
 that is not a part.
+
+### The builder as JSON
+
+One process describes a transaction, another builds it with its own provider and the user's wallet.
+The same JSON keeps a draft in a database, or repeats a build elsewhere:
+
+```ts
+import { output, TxBuilder } from "@meshsdk/transaction";
+
+// one process describes the transaction
+const order = new TxBuilder({ network: "preprod" }).add(
+  output({ address: recipient, value: { lovelace: 5_000_000n } }),
+);
+const text = JSON.stringify(order); // calls order.toJSON()
+
+// another builds it, with its own provider and the user's wallet
+const builder = TxBuilder.fromJSON(JSON.parse(text), { provider });
+const plan = await builder.plan([], { payer: wallet }); // [] adds nothing to the parts it holds
+```
+
+The JSON (`TxBuilderJSON`, version 1) holds the network, the parts added with `add`, in order, and
+what the builder was given of `params`, `costModels`, `deposits`, `planDefaults` and the name and
+options of its strategies. Every `bigint` is a decimal string. A public network is written by its
+name; a config that differs from it in any member, such as another slot clock, is written whole.
+Parts and options given to `build()` or `plan()` are not in it.
+
+Live objects are not in it: `provider`, `submitter`, `store`, `evaluator` (`null` too) and
+`serializer`. Give them to `fromJSON` again, in its options (`TxBuilderLiveOptions`: these and the
+three strategies, nothing else). A builder read without its store records no plan (see
+[Storage](#storage)).
+
+- **It is a description, not a payment.** Building from it twice makes two transactions. What
+  must be paid once is a [plan](#plans) with an `id`: keep its JSON or its store record.
+- **What it holds decides who is paid.** When it comes from another party, read what the build
+  made (`outputs`, `inputs`, `fee`) before signing it.
+- **What was read is not written.** `params` and `costModels` are in the JSON only when they were
+  options. To have them in it, describe the transaction on a builder made with them:
+  `new TxBuilder({ ...(await builder.chain()), provider })`. With them, the same payer snapshot and
+  arguments and the local evaluator, the build is the same byte for byte (see
+  [Offline, and a deterministic build](#offline-and-a-deterministic-build)).
+- **A strategy is code** (see [Selection and change](#selection-and-change)). The JSON holds its
+  name and options, and `fromJSON` wants the same one: a strategy that is missing, that the JSON
+  does not name, or that has another name or other options is `INVALID_OPTION`. A bare function
+  is written as `"custom"`, so any bare function is accepted for it.
+- **A redeemer or datum function** cannot be written: `toJSON()` throws `NOT_SERIALIZABLE` (see
+  [Redeemer functions](#redeemer-functions-a-second-builder-without-a-store)), as it does for
+  any value that `fromJSON` would not read back.
+- **The reading is strict** and makes no request. A member of the JSON or of a part, or a part kind,
+  that the library does not know, and a newer version are `INVALID_OPTION`. The constructor's
+  errors come through, such as `NETWORK_MISMATCH` for a provider of another network.
+
+| JSON               | What it holds                            | Read by                             |
+| ------------------ | ---------------------------------------- | ----------------------------------- |
+| `builder.toJSON()` | settings and parts; nothing is built     | `TxBuilder.fromJSON(json, options)` |
+| `built.toJSON()`   | one built transaction and its signatures | `builder.restore(json)`             |
+| `plan.toJSON()`    | the steps of a plan and their state      | `builder.resume(json)`              |
+
+`built` is a `BuiltTx` (see [The path without a lifecycle](#the-path-without-a-lifecycle)).
 
 ## Payer, signer, submitter
 
@@ -1490,7 +1550,8 @@ A redeemer may be a function of the final transaction (an input's index, for exa
 [Scripts](#scripts)). A function cannot be written as data: on a builder with a store,
 `builder.plan(parts)` throws `NOT_SERIALIZABLE` at once, before any request. A contract that puts
 an index into its redeemer uses a second builder without a store for it: that plan lives in
-memory and is lost with the process. There is no `store: false` option.
+memory and is lost with the process. There is no `store: false` option. `toJSON()` of a builder
+that holds such a part throws the same error.
 
 ```ts
 import { mConStr0 } from "@meshsdk/core";
@@ -1756,7 +1817,8 @@ holds, else `INVALID_OPTION` (`json`). A record of another network is `NETWORK_M
 another kind, of a newer version or with content this library does not read is `INVALID_STATE`
 (`recordVersion`). Its errors quote nothing of the record but its network. A plan's JSON goes to
 `resume`, not to `restore`. A cold signer of a build with a provider is an ordinary plan:
-`await builder.plan()`, `addWitnesses()`, `run()`.
+`await builder.plan()`, `addWitnesses()`, `run()`. The builder itself can be kept as JSON too:
+see [The builder as JSON](#the-builder-as-json).
 
 ### A transaction built elsewhere
 
@@ -2600,7 +2662,8 @@ It returns the candidates to add. More than the need is fine, less is asked for 
 `INSUFFICIENT_FUNDS`. It is called any number of times and must be synchronous; keep no state in it.
 `price` says whether a set is enough and whether the transaction fits, so a strategy need not work
 out fees, sizes or the lovelace of the change. It assembles the transaction each time: call it on
-the sets worth asking about, not on every candidate of a large wallet.
+the sets worth asking about, not on every candidate of a large wallet. The `name` and `options` of a
+strategy are what the [JSON of a builder](#the-builder-as-json) knows it by.
 
 Release 2.0 called the function with three arguments, `(need, candidates, context)`. Now everything
 comes in one object: `(need, candidates) => …` becomes `({ need, candidates }) => …`. A function
@@ -2994,7 +3057,7 @@ message of a plan's `TxPlanError` says.
 | `INVALID_GUARD`            | `TxBuildError` | a key guard whose hash is the hash of one of the transaction's scripts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `{ reason: "scriptHash", hash }`                                                                                              | no                                                                           |
 | `INVALID_SELECTION`        | `TxBuildError` | `coinSelection` or `collateralSelection` returned an out ref that names no candidate (`notACandidate`), the latter put up more UTxOs than a transaction takes (`tooManyCollateral`), or `changeSelection` divided the change in a way that cannot be done: it names an output the parts do not make (`noSuchOutput`), sets apart more of a token than the change holds (`beyondChange`), or sends the rest to another address than the payer's change address though inputs of the payer were selected, or rewards withdrawn because they were needed (`payerFunds`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `{ reason, utxo? }`, `{ reason, count?, max? }`, `{ reason, output? }`, `{ reason, unit?, missing? }`, `{ reason, address? }` | no                                                                           |
 | `ABORTED`                  | `TxBuildError` | the call's `signal` aborted it, in any call; `cause` is the signal's reason                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | none                                                                                                                          | no                                                                           |
-| `NOT_SERIALIZABLE`         | `TxBuildError` | a part holds a function for its redeemer or its datum: a plan's `toJSON()`, and `builder.plan()` on a builder with a store                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | none                                                                                                                          | no                                                                           |
+| `NOT_SERIALIZABLE`         | `TxBuildError` | a part holds a function for its redeemer or its datum: a plan's or a builder's `toJSON()`, and `builder.plan()` on a builder with a store; also a builder's `toJSON()` with a part or an option that holds a value `fromJSON` would not read back                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | none                                                                                                                          | no                                                                           |
 | `WALLET_FAILED`            | `TxBuildError` | reading the payer from a wallet failed, or its answer cannot be read (two entries that name one output and differ among them)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `{ walletCode? }`                                                                                                             | no                                                                           |
 | `INVALID_OPTION`           | `TxBuildError` | an option or argument of a value not accepted, also of a public function (`details.option` names the argument), or options with a member the call does not know; for options, a signer, a key, a payer, a submitter, a `signal` or a `tx`, and for a text, an object or a list given in place of a credential, a hash, an id, a number or a function, `details.value` is only its JavaScript type, and the message tells a text by its shape, never quoting it; from `fromCbor`, a `tx` it refuses (see [A transaction built elsewhere](#a-transaction-built-elsewhere)) and `knownUtxos` that is not a list of UTxOs or names one output in two different entries (as do `knownUtxos` of `build` and a plan, `spent` of `requiredSigners` and the `utxos` of a snapshot payer); from `builder.plan()` and `plan.add`, `steps` for a step of no known form or name, a link the plan cannot fill, or a step that cannot stand on the step before it, and from `add` also a name the plan has with other parts, more than 32 steps, or a builder that holds parts from `builder.add`; `payer` for a payer that answered two change addresses in one call | `{ option, value, allowed }`                                                                                                  | no                                                                           |
 | `UNKNOWN_LABEL`            | `TxBuildError` | `outputOf` with a label no output has; in a plan, a link to a label no output of that step has                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `{ label, labels }`                                                                                                           | no                                                                           |

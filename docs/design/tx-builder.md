@@ -491,6 +491,27 @@ execution units, redeemers, resolved inputs, and outputs and change as labelled 
 the keys that must sign with the roles each is needed in (`signers`), validity, network, warnings
 and the resolved parts; see [The result][r-result].
 
+### The builder as JSON
+
+`builder.toJSON()` writes what is data of a builder, and `TxBuilder.fromJSON(json, options)` makes
+the builder again. Written: the network, the parts added with `add` in the encoding of a plan's
+record, `params`, `costModels` and `planDefaults` when they were given, `deposits` when one of its
+two members is given, and the name and options of each strategy, with every `bigint` as its
+decimal string. Not written: the provider, submitter, store, evaluator and serializer, which are
+given again, and anything read from the provider. The writer reads its own result back, so it
+returns nothing that the reader refuses, and throws `NOT_SERIALIZABLE` in its place.
+
+The reading is strict: a member of the JSON or of a part, a part kind or a version it does not
+know is `INVALID_OPTION`, not dropped, since a dropped part or setting would make another
+transaction. It makes no request.
+
+A strategy is a function, so the reader takes it again and refuses one that is missing, not named
+by the JSON, or of another name or options: the builder read is the builder written, or an error.
+
+The network is written by name only when the config equals the public network of that name in
+every member. A config may carry the name `preprod` with another slot clock, an emulator's for
+example, and the name alone would convert times to other slots after reading.
+
 ### Time and chains
 
 `validity({ from, until })` takes POSIX milliseconds (`number`, `bigint` or `Date`), converted on
@@ -720,8 +741,8 @@ rule.
   the normal form, every refusal, and the conversions both ways; `utxo-forms.test.ts`: one build
   from each form gives the same transaction.
 - `builder.test.ts` and the unit tests beside it (`payer`, `selection`, `chain`, `network`,
-  `result`, `sign`, `key-signer`, `built-tx`, `add`, `errors`, ...): balancing, deposits and
-  refunds of every kind, resolution and fetch counts, the evaluation loop and its errors,
+  `result`, `sign`, `key-signer`, `built-tx`, `add`, `json`, `errors`, ...): balancing, deposits
+  and refunds of every kind, resolution and fetch counts, the evaluation loop and its errors,
   collateral choices, payer forms, `after`, the signing functions, signers and the transaction
   `build()` returns; `sign-safety` holds the rules that keep a key inside its signer and a
   signature tied to its body.
@@ -732,9 +753,10 @@ rule.
   `evaluator-emulator`, `network-emulator`, `payer-emulator`, `selection-emulator`,
   `traps-emulator`.
 - On `TxEmulator` of `@meshsdk/tx-emulator`: `add-emulator`, `chain-emulator`, `redeemer-emulator`,
-  `script-witness-emulator`, `sign-emulator`, `built-tx-emulator`, `validity-emulator`; the plan
-  tests under `plan/` that need a chain, beside the state machine's own tests (`state-table`,
-  `state-rules`, `state-random`) and those of the record and stores (`json`, `record`, `store`);
+  `script-witness-emulator`, `sign-emulator`, `built-tx-emulator`, `validity-emulator`,
+  `json-emulator`; the plan tests under `plan/` that need a chain, beside the state machine's own
+  tests (`state-table`, `state-rules`, `state-random`) and those of the record and stores (`json`,
+  `record`, `store`);
   the old `MeshTxBuilder`'s adapter tests (`test/mesh-tx-builder/legacy-adapter-*`); and the README
   doc-test, `test/readme.test.ts`, which runs the task lines of the README's first example as they
   stand there and checks that its table of errors names every code. See [Testing on the emulator][r-testing].

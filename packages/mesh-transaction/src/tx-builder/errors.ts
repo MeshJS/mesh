@@ -77,7 +77,10 @@ export type TxBuildErrorCode =
   | "INVALID_SELECTION"
   /** The call's `signal` aborted it */
   | "ABORTED"
-  /** A part holds a function for its redeemer or its datum, which cannot be written as data */
+  /**
+   * What cannot be written as data: a part that holds a function for its redeemer or its datum;
+   * for the JSON of a builder also a part or an option with a value `fromJSON` would not read
+   */
   | "NOT_SERIALIZABLE"
   /** Reading the payer from a wallet failed */
   | "WALLET_FAILED"

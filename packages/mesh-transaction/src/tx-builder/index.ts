@@ -42,6 +42,7 @@ export {
   type BuiltOutput,
   type BuildWarning,
 } from "./builder";
+export type { TxBuilderJSON, TxBuilderLiveOptions, StrategyJSON } from "./json";
 export { outputOf, utxosAfter } from "./chain";
 export { minFee, minCoin, type MinFeeContext } from "./fee";
 export {

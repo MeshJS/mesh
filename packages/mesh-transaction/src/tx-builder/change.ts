@@ -135,6 +135,7 @@ export type SelectChange = (context: ChangeContext) => ChangeAllocation;
 
 /** A strategy for the change with a name */
 export type ChangeSelector = {
+  /** With its options, what the JSON of a builder knows the strategy by */
   readonly name: string;
   readonly options?: StrategyOptions;
   readonly selectChange: SelectChange;

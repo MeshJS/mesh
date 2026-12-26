@@ -49,6 +49,7 @@ import type { BuiltTx, BuiltTxJSON } from "./built-tx";
 import type { ChainedTx } from "./chain";
 import type { ChangeSelector, SelectChange } from "./change";
 import type { AnyTxBuildError, PartFailure } from "./errors";
+import type { TxBuilderJSON, TxBuilderLiveOptions } from "./json";
 import type { NetworkEntry } from "./network";
 import type {
   CredentialInput,
@@ -134,6 +135,7 @@ import {
 } from "./fee";
 import { withDefaultGuardrails } from "./guardrails";
 import { auxiliaryDataHashOf, scriptDataHashOf } from "./hashes";
+import { encodeBuilder, readBuilder } from "./json";
 import {
   checkNetworks,
   checkProviderNetwork,
@@ -2909,6 +2911,55 @@ export class TxBuilder {
       value: Object.freeze([...this.added, ...added]),
     });
     return next;
+  }
+
+  /**
+   * This builder as plain JSON data: its settings that are data and the parts added with `add`.
+   * `JSON.stringify(builder)` calls it, and `TxBuilder.fromJSON` reads it. It describes a
+   * transaction and holds nothing built: a built one has `BuiltTx.toJSON()`, a plan
+   * `TxPlan.toJSON()`.
+   *
+   * ```ts
+   * const text = JSON.stringify(builder.add(output({ address: to, value })));
+   * ```
+   *
+   * Not in it: the provider, the submitter, the store, the evaluator (nor `evaluator: null`) and
+   * the serializer. A strategy is in it by its name and options alone. `params` and
+   * `costModels` are in it only when the builder was given them.
+   * @throws TxBuildError NOT_SERIALIZABLE for a part that holds a redeemer or datum function, and
+   *   for a part or an option that holds a value `fromJSON` would not read back
+   */
+  toJSON(): TxBuilderJSON {
+    return encodeBuilder(this, this.added);
+  }
+
+  /**
+   * The builder `toJSON()` was called on, made again from its JSON and the live objects, which
+   * are given here. Nothing is requested.
+   *
+   * ```ts
+   * const builder = TxBuilder.fromJSON(JSON.parse(text), { provider });
+   * const plan = await builder.plan([], { payer: wallet });
+   * ```
+   *
+   * Not in the JSON, and so given again where the builder written had one: `provider`,
+   * `submitter`, `store`, `evaluator` (`null` too), `serializer`, and each strategy, with the
+   * name and options the JSON holds.
+   * @throws TxBuildError INVALID_OPTION (`json`) for a value that is not the JSON of a
+   *   `TxBuilder` or holds a member this library does not read; (`version`) for another
+   *   version; (`params`, `costModels`, `deposits`, `planDefaults`, `parts`) for content this
+   *   library does not read; (`coinSelection`, `collateralSelection`, `changeSelection`) for a
+   *   strategy that is missing, not named by the JSON, of another name or of other options;
+   *   (`options`) for options with another member
+   * @throws TxBuildError what the constructor throws: INVALID_OPTION, UNSUPPORTED_SERIALIZER,
+   *   NETWORK_MISMATCH
+   */
+  static fromJSON(
+    json: TxBuilderJSON,
+    options?: TxBuilderLiveOptions,
+  ): TxBuilder {
+    const read = readBuilder(json, options);
+    return new TxBuilder(read.options).add(read.parts);
   }
 
   /**

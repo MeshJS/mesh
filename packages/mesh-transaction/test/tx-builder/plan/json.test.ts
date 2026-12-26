@@ -670,6 +670,7 @@ describe("the encoding of parts", () => {
     expect((error as TxBuildError).label).toBe("unlock");
     expect((error as TxBuildError).details).toBeUndefined();
     expect((error as Error).message).toMatch(/^spend "unlock": /);
+    expect((error as Error).message).toContain("to write this plan");
     // Every kind that takes a Plutus witness
     for (const part of [
       mint.plutus({

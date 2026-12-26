@@ -144,6 +144,7 @@ export type StrategyOptions = Readonly<Record<string, string | number>>;
 
 /** A strategy of input selection with a name */
 export type CoinSelector = {
+  /** With its options, what the JSON of a builder knows the strategy by */
   readonly name: string;
   readonly options?: StrategyOptions;
   readonly selectInputs: SelectInputs;
@@ -151,6 +152,7 @@ export type CoinSelector = {
 
 /** A strategy for collateral with a name */
 export type CollateralSelector = {
+  /** With its options, what the JSON of a builder knows the strategy by */
   readonly name: string;
   readonly options?: StrategyOptions;
   readonly selectCollateral: SelectCollateral;

@@ -26,8 +26,11 @@ import type {
   StepPartEntry,
   StepParts,
   StoredTxPlanJSON,
+  StrategyJSON,
   SubmitFailureReason,
   SubmitTxOptions,
+  TxBuilderJSON,
+  TxBuilderLiveOptions,
   TxInclusion,
   TxPlan,
   TxPlanJSON,
@@ -357,6 +360,23 @@ describe("public entrypoint", () => {
       "decodeBuilt",
       "unquoted",
     ])
+      expect(publicApi).not.toHaveProperty(name);
+  });
+
+  it("exports the JSON types of a builder, and not their encoding", () => {
+    const strategy: StrategyJSON = { name: "custom" };
+    const json: TxBuilderJSON = {
+      kind: "TxBuilder",
+      version: 1,
+      network: "preprod",
+      coinSelection: strategy,
+      parts: [],
+    };
+    const live: TxBuilderLiveOptions = { evaluator: null };
+    expect([json.kind, live.evaluator]).toEqual(["TxBuilder", null]);
+    expect(typeof publicApi.TxBuilder.prototype.toJSON).toBe("function");
+    expect(typeof publicApi.TxBuilder.fromJSON).toBe("function");
+    for (const name of ["encodeBuilder", "readBuilder"])
       expect(publicApi).not.toHaveProperty(name);
   });
 

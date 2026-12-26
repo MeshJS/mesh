@@ -136,11 +136,13 @@ const functionOf = (
 /**
  * The parts as a record holds them: their own shapes, every `bigint` as its decimal string; a
  * part linked to an earlier step with its `link` as it is
+ * @param writing What the parts are written for, as the message of a refusal says it
  * @throws TxBuildError NOT_SERIALIZABLE, with the part's kind and label, at the first part that
  *   holds a function in place of its redeemer or of its datum
  */
 export const encodeParts = (
   parts: readonly (TxPart | LinkedPart)[],
+  writing = "this plan",
 ): unknown[] =>
   parts.map((part, i) => {
     const held = functionOf(part);
@@ -148,8 +150,8 @@ export const encodeParts = (
       throw new TxBuildError(
         "NOT_SERIALIZABLE",
         held === "redeemer"
-          ? "the part's redeemer is a function of the final transaction, which cannot be written as data: give the redeemer data as a value to write this plan"
-          : "the part's datum is a function of what the output holds, which cannot be written as data: give the datum as a value to write this plan",
+          ? `the part's redeemer is a function of the final transaction, which cannot be written as data: give the redeemer data as a value to write ${writing}`
+          : `the part's datum is a function of what the output holds, which cannot be written as data: give the datum as a value to write ${writing}`,
         {
           part: part.kind,
           ...(part.label !== undefined && { label: part.label }),
@@ -1032,7 +1034,11 @@ const decodePart = (
     typeof kind !== "string" ||
     !Object.prototype.hasOwnProperty.call(PARTS, kind)
   )
-    unread(`${path}: the part kind ${show(kind)}`);
+    unread(
+      quoting
+        ? `${path}: the part kind ${show(kind)}`
+        : `${path} is of a part kind this library does not know`,
+    );
   if (links && json.link !== undefined) return decodeLinkedPart(json, path);
   const reader = PARTS[kind as TxPart["kind"]];
   known(json, ["kind", "label", ...reader.members], path);
