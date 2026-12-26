@@ -2,17 +2,41 @@ import type {
   Cip30WalletApi,
   IFetcher,
   ISubmitter,
+  LanguageVersion,
   NetworkConfig,
 } from "@meshsdk/common";
-import { Address } from "@meshsdk/core-cst";
+import { Address, CredentialType } from "@meshsdk/core-cst";
 
 import type { NetworkEntry } from "./network";
-import type { Utxo, UtxoInput } from "./parts/types";
+import type {
+  LinkedPart,
+  NativeWitness,
+  OutputPart,
+  SpendPart,
+  TxPart,
+  Utxo,
+  UtxoInput,
+} from "./parts/types";
 import { throwIfAborted } from "./abort";
+import { isKeyLocked } from "./balance";
 import { TxBuildError } from "./errors";
-import { checkNetworks, utxoEntry } from "./network";
-import { addressText, errorText, isObject, textShape } from "./parts/normalize";
-import { placeUtxos, readPlaced, UtxoTwiceError } from "./parts/utxo";
+import { checkNetworks, heldUtxos, partEntries, utxoEntry } from "./network";
+import { spend } from "./parts/inputs";
+import {
+  addressText,
+  errorText,
+  freeze,
+  isObject,
+  outRefString,
+  textShape,
+} from "./parts/normalize";
+import {
+  describeScriptRef,
+  placeUtxos,
+  readPlaced,
+  utxoKey,
+  UtxoTwiceError,
+} from "./parts/utxo";
 
 /** The vkey witnesses a transaction needs, as key hashes */
 export type RequiredKeys = readonly string[];
@@ -62,15 +86,20 @@ export type PayerSnapshot = {
 export type PayerSnapshotInput = {
   /** The address the change goes to, in bech32 or hex */
   readonly changeAddress: string;
-  /** The UTxOs the build may select from, each in any form the builder takes one */
-  readonly utxos: readonly UtxoInput[];
+  /**
+   * The UTxOs the build may select from, each in any form the builder takes one. One that a script
+   * locks is given as the part that spends it, `spend.native({ utxo, script })` or
+   * `spend.plutus({ utxo, script, redeemer })`; given as the UTxO alone it is never selected
+   */
+  readonly utxos: readonly (UtxoInput | SpendPart)[];
 };
 
 /**
  * Who pays for a build and gets its change:
  * - a wallet: its change address and UTxOs, read at this build;
  * - an address, bech32 or hex: change to it, its UTxOs read through the provider;
- * - a snapshot: both as given, nothing read.
+ * - a snapshot: both as given, nothing read but a script that a part of it names by out ref. Its
+ *   UTxOs that scripts lock pay as well, given with what spends them.
  */
 export type Payer = TxWallet | string | PayerSnapshotInput;
 
@@ -93,6 +122,10 @@ export type PayerSource =
   | {
       readonly form: "snapshot";
       readonly snapshot: PayerSnapshot;
+      /** The parts that spend those of its UTxOs scripts lock, as given; none without any */
+      readonly spends?: readonly SpendPart[];
+      /** As of a `PayerRead` */
+      readonly scriptMissing?: readonly SpendPart[];
       readonly getCollateral?: GetCollateral;
     }
   | { readonly form: "address"; readonly address: string }
@@ -157,6 +190,241 @@ export const readPayerUtxos = (
 };
 
 /**
+ * A snapshot's list told apart: its UTxOs, one for each entry, a part that spends a UTxO standing
+ * for it; and the parts of those that scripts lock. A part that spends what a key locks says no
+ * more than the UTxO
+ * @throws TxBuildError INVALID_OPTION for a part that does not hold its UTxO, and for two parts
+ *   that spend one: they may carry different redeemers, and the builder does not choose
+ */
+const splitSpends = (
+  list: readonly unknown[],
+): { entries: unknown[]; spends: SpendPart[] } => {
+  const places = new Map<string, number>();
+  const spends: SpendPart[] = [];
+  const entries = list.map((entry, i) => {
+    if (!isObject(entry) || entry.kind !== "spend") return entry;
+    const { utxo, witness } = entry as Partial<SpendPart>;
+    if (utxo === undefined)
+      throw invalidPayer(
+        "spend",
+        `the snapshot's entry ${i} is a part that spends an output given ${"link" in entry ? "as a link to a step" : "by reference"}: give it the UTxO in full, as no UTxO of a snapshot is looked up`,
+      );
+    if (witness?.type !== "native" && witness?.type !== "plutus") return utxo;
+    const key = utxoKey(utxo);
+    const place = places.get(key);
+    if (place === undefined) {
+      places.set(key, i);
+      spends.push(entry as unknown as SpendPart);
+    } else if (list[place] !== entry)
+      throw invalidPayer(
+        "spend",
+        `the snapshot's entries ${place} and ${i} are two parts that spend ${key}: give one of them`,
+      );
+    return utxo;
+  });
+  return { entries, spends };
+};
+
+/** The hash of the script whose address it is; undefined for the address of a key */
+const scriptOfAddress = (address: string): string | undefined => {
+  const lock = Address.fromString(address)?.getProps().paymentPart;
+  return lock?.type === CredentialType.ScriptHash
+    ? lock.hash.toString()
+    : undefined;
+};
+
+/** The outputs a part shows: those it holds in full, or the one it makes */
+export const shownBy = (part: TxPart | LinkedPart): Pick<Utxo, "script">[] => {
+  if (part.kind !== "output") return heldUtxos(part as TxPart);
+  const { script_ref: scriptRef } = part.output;
+  return scriptRef ? [{ script: describeScriptRef(scriptRef) }] : [];
+};
+
+/**
+ * Refuses change that would be lost: at the address of a script that can never spend the output it
+ * is in. Plutus V1 and V2 scripts spend none without a datum, and a V1 script none with an inline
+ * one: it runs in no transaction that spends such an output. A script is known by the parts that
+ * run it: its address says nothing of its version. One whose version nothing tells, as the output
+ * it is read from is not there, is taken for a V2 script
+ * @param change The outputs that hold some of the change, wherever they are, and those of them that
+ *   `changeSelection` put there itself
+ * @param parts The parts of the transaction, and those given for the payer's UTxOs
+ * @param to Where the change goes when nothing else says: the payer's change address, and that of
+ *   `sendAllTo` when it is given
+ * @param cause How the scripts of the transaction failed, when they did
+ * @throws TxBuildError INVALID_OPTION naming what sends it there: `payer`, `sendAllTo`,
+ *   `changeSelection`, or `change` for an output of the parts with `change: true`
+ */
+export const refuseLostChange = (
+  {
+    holders,
+    chosen,
+  }: {
+    readonly holders: readonly OutputPart[];
+    readonly chosen: ReadonlySet<OutputPart>;
+  },
+  parts: readonly TxPart[],
+  to: { readonly changeAddress: string; readonly sendAllTo?: string },
+  cause?: unknown,
+) => {
+  // The versions of the scripts the parts run, by hash
+  const versions = new Map<string, string | undefined>();
+  for (const part of parts) {
+    if (!("witness" in part) || part.witness.type !== "plutus") continue;
+    const { scriptHash, version } = part.witness.script;
+    const hash =
+      scriptHash ??
+      (part.kind === "spend" && part.utxo
+        ? scriptOfAddress(part.utxo.address)
+        : undefined);
+    if (hash !== undefined) versions.set(hash, version ?? versions.get(hash));
+  }
+  if (versions.size === 0) return;
+  // As the hash of a script is that of its version too, any output with it tells the version
+  for (const { script } of parts.flatMap(shownBy))
+    if (script?.type === "plutus" && versions.has(script.hash))
+      versions.set(script.hash, script.version);
+  for (const holder of holders) {
+    const { kind, label, change, output } = holder;
+    const { address, plutus_data: datum } = output;
+    const hash = scriptOfAddress(address);
+    if (hash === undefined || !versions.has(hash)) continue;
+    const version = versions.get(hash);
+    if (version !== undefined && version !== "V1" && version !== "V2") continue;
+    const inline = version === "V1" && datum?.type === "DATA";
+    if (datum !== undefined && !inline) continue;
+    const isKnown = version !== undefined;
+    const script = isKnown ? `a Plutus ${version} script` : "a Plutus script";
+    const such = isKnown ? "such a script" : "a V1 or V2 script";
+    const which = isKnown ? "which" : `and ${such}`;
+    const lost = `an output with${inline ? " an inline" : "out a"} datum`;
+    const one =
+      version === "V1" ? 'one by its hash, { type: "hash", data }' : "one";
+    const hint = isKnown
+      ? ""
+      : "; the version of this one is not known, as the output its part reads it from is not there for this transaction: state it in the part, script: { reference, version }, and V3 is not refused";
+    const own = !chosen.has(holder);
+    if (own && to.sendAllTo === undefined && address === to.changeAddress)
+      throw invalidPayer(
+        "string",
+        `its change would go to the address of ${script} in ${lost}, which ${such} can never spend: give that output ${one}, as output({ address, value: {}, change: true, datum }), or the payer another change address${hint}`,
+        cause,
+      );
+    const [option, reason] =
+      to.sendAllTo !== undefined
+        ? [
+            "sendAllTo",
+            `invalid sendAllTo: it is the address of ${script}, ${which} can never spend ${lost}: name the inputs in the parts, and send what they leave there with output({ address, value: {}, change: true, datum })${hint}`,
+          ]
+        : own && change
+          ? [
+              "change",
+              `the output with change: true is at the address of ${script}, ${which} can never spend ${lost}: give it ${one}${hint}`,
+            ]
+          : [
+              "changeSelection",
+              `invalid changeSelection: it leaves change at the address of ${script} in ${lost}, which ${such} can never spend: give that output ${one}${hint}`,
+            ];
+    throw new TxBuildError("INVALID_OPTION", reason, {
+      part: kind,
+      ...(label !== undefined && { label }),
+      ...(cause !== undefined && { cause }),
+      details: {
+        option,
+        value: address,
+        allowed: `an output with a datum${version === "V1" ? " by its hash" : ""} at the address of such a script`,
+      },
+    });
+  }
+};
+
+/**
+ * A payer as one transaction may use it: the parts among `spends` that read their script from an
+ * output that is not there for it go to `scriptMissing`, with the version of a Plutus script where
+ * an output known tells it, whatever the part states: `refuseLostChange` asks for it. The very
+ * payer given when there are none
+ * @param isGone Whether the output of an out ref, `txHash#index`, is not there
+ * @param known The outputs known, given the out refs of those gone. As the hash of a script is that
+ *   of its version too, any that holds the script tells it
+ */
+export const setApart = <P extends Pick<PayerRead, "spends" | "scriptMissing">>(
+  payer: P,
+  isGone: (outRef: string) => boolean,
+  known: (
+    gone: ReadonlySet<string>,
+  ) => Iterable<Pick<Utxo, "script">> = () => [],
+): P => {
+  const { spends = [], scriptMissing = [] } = payer;
+  const gone = new Set<string>();
+  const missing = new Set(
+    spends.filter(({ witness }) => {
+      if (witness.type === "key" || witness.script.type !== "reference")
+        return false;
+      const outRef = outRefString(witness.script.input);
+      if (!isGone(outRef)) return false;
+      gone.add(outRef);
+      return true;
+    }),
+  );
+  if (missing.size === 0) return payer;
+  const versions = new Map<string, LanguageVersion>();
+  for (const { script } of known(gone))
+    if (script?.type === "plutus") versions.set(script.hash, script.version);
+  const withVersion = (part: SpendPart): SpendPart => {
+    const { witness, utxo } = part;
+    const version = versions.get(scriptOfAddress(utxo!.address) ?? "");
+    if (witness.type !== "plutus" || version === undefined) return part;
+    return {
+      ...part,
+      witness: { ...witness, script: { ...witness.script, version } },
+    };
+  };
+  return {
+    ...payer,
+    spends: spends.filter((part) => !missing.has(part)),
+    scriptMissing: [...scriptMissing, ...Array.from(missing, withVersion)],
+  };
+};
+
+/** The part that spends a UTxO of a payer; undefined for one it cannot spend */
+export type SpendOf = (utxo: Utxo) => SpendPart | undefined;
+
+/**
+ * How a payer spends its UTxOs. One that a key locks takes no more than the key's signature. One
+ * that a script locks is spent by the part its list gives for it. The change of an earlier
+ * transaction is in no list yet: at the address of a native script it is spent with the witness
+ * given for another UTxO of that script. A Plutus script takes a redeemer and a datum for the one
+ * UTxO: what spends one says nothing of another
+ * @param spends The parts given for the UTxOs of the payer that scripts lock
+ * @param isChange Whether a UTxO is such change
+ */
+export const spenderOf = (
+  spends: readonly SpendPart[] = [],
+  isChange: (utxo: Utxo) => boolean = () => false,
+): SpendOf => {
+  const own = new Map(spends.map((part) => [outRefString(part.input), part]));
+  const native = new Map<string, NativeWitness>();
+  for (const { witness } of spends)
+    if (witness.type === "native" && !native.has(witness.script.scriptHash!))
+      native.set(witness.script.scriptHash!, witness);
+  return (utxo) => {
+    if (isKeyLocked(utxo)) return spend.pubKey({ utxo });
+    const part = own.get(utxoKey(utxo));
+    if (part || native.size === 0 || !isChange(utxo)) return part;
+    const witness = native.get(scriptOfAddress(utxo.address) ?? "");
+    return (
+      witness &&
+      freeze({
+        kind: "spend",
+        input: { transaction_id: utxo.txHash, index: utxo.outputIndex },
+        utxo,
+        witness,
+      })
+    );
+  };
+};
+
+/**
  * The error for a payer, or a snapshot's change address, that is no payment address, or is of
  * no known form. A private key may be given there by mistake, so the message tells the shape of
  * what was given and `details.value` its JavaScript type, never the value, and the parser's
@@ -176,8 +444,8 @@ const unreadablePayer = (value: unknown, what: string) =>
  * Tells the form of a payer by its shape (a string, then a wallet, then a snapshot) and converts
  * what is given as data: an address and a snapshot. Nothing is requested.
  * @throws TxBuildError MISSING_PAYER for no payer; INVALID_OPTION for a payer of no known form,
- *   an address that does not parse or is a reward address, a snapshot entry that is not a UTxO,
- *   and two entries of a snapshot that name one output and differ
+ *   an address that does not parse or is a reward address, a snapshot entry that is not a UTxO nor
+ *   a part that holds and spends one, and two entries of a snapshot that name one output and differ
  */
 export const toPayerSource = (payer: unknown): PayerSource => {
   if (payer === undefined || payer === null)
@@ -205,9 +473,10 @@ export const toPayerSource = (payer: unknown): PayerSource => {
         "the snapshot's change address",
       );
     }
+    const { entries, spends } = splitSpends(payer.utxos as unknown[]);
     let utxos: Utxo[];
     try {
-      utxos = readPayerUtxos(payer.utxos as unknown[], (error, i, entry) =>
+      utxos = readPayerUtxos(entries, (error, i, entry) =>
         invalidPayer(
           typeOf(entry),
           `the snapshot's UTxO ${i} is neither a UTxO object nor the CBOR of one: ${errorText(error)}`,
@@ -221,12 +490,28 @@ export const toPayerSource = (payer: unknown): PayerSource => {
         `the snapshot's UTxOs ${error.at[0]} and ${error.at[1]} name the output ${error.key} ${error.how}`,
       );
     }
-    return { form: "snapshot", snapshot: { changeAddress, utxos } };
+    return {
+      form: "snapshot",
+      snapshot: { changeAddress, utxos },
+      ...(spends.length > 0 && { spends }),
+    };
   }
   throw invalidPayer(
     typeOf(payer),
     `expected ${PAYER_FORMS}; got an object of none of these forms`,
   );
+};
+
+/**
+ * The change address of a payer whose `utxos` hold parts that spend them, told without a request;
+ * undefined for any other payer. Such a payer cannot be read again from its address alone
+ */
+export const addressWithSpends = (payer: unknown): string | undefined => {
+  if (payer === undefined) return undefined;
+  const source = toPayerSource(payer);
+  return source.form === "snapshot" && source.spends !== undefined
+    ? source.snapshot.changeAddress
+    : undefined;
 };
 
 /** The addresses a payer is given with, for the network check made before any request */
@@ -238,6 +523,7 @@ export const givenPayerEntries = (source: PayerSource): NetworkEntry[] => {
       return [
         { role: "payer", address: source.snapshot.changeAddress },
         ...source.snapshot.utxos.map((utxo) => utxoEntry(utxo)),
+        ...(source.spends ?? []).flatMap(partEntries),
       ];
     default:
       return [];
@@ -264,6 +550,13 @@ export type GetCollateral = (params: {
  */
 export type PayerRead = {
   readonly snapshot: PayerSnapshot;
+  /** The parts that spend those of its UTxOs scripts lock, as a snapshot gives them */
+  readonly spends?: readonly SpendPart[];
+  /**
+   * Such parts that the transaction it pays for cannot use: the output they read their script from
+   * is spent before it, or made after it
+   */
+  readonly scriptMissing?: readonly SpendPart[];
   readonly getCollateral?: GetCollateral;
   /**
    * The snapshot is the application's own, given as it is: nothing of it was read through the
@@ -475,14 +768,15 @@ export const readPayerSource = async (
   source: PayerSource,
   ctx: PayerReadContext,
 ): Promise<PayerRead> => {
-  if (source.form === "snapshot")
-    return source.getCollateral
-      ? {
-          snapshot: source.snapshot,
-          getCollateral: source.getCollateral,
-          given: true,
-        }
-      : { snapshot: source.snapshot, given: true };
+  if (source.form === "snapshot") {
+    const { snapshot, spends, getCollateral } = source;
+    return {
+      snapshot,
+      ...(spends && { spends }),
+      ...(getCollateral && { getCollateral }),
+      given: true,
+    };
+  }
   if (source.form === "wallet") return readWallet(source.wallet, ctx);
   const utxos = await fetchPayerUtxos(source.address, ctx);
   checkNetworks(

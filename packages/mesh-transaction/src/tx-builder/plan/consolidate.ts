@@ -2,16 +2,23 @@ import type { Protocol } from "@meshsdk/common";
 import { Address } from "@meshsdk/core-cst";
 
 import type { BuildOptions, BuiltTxData, TxBuilder } from "../builder";
-import type { OutputPart, TxPart, Utxo, ValidityPart } from "../parts/types";
+import type {
+  OutputPart,
+  SpendPart,
+  TxPart,
+  Utxo,
+  ValidityPart,
+} from "../parts/types";
 import type { PayerRead, PayerSource } from "../payer";
-import { bundleTokens, isKeyLocked, oversizedRoundOf } from "../balance";
+import { answerOf, isConsolidable, oversizedRoundOf } from "../balance";
 import { foldTransactions, outRefKey } from "../chain";
+import { bundleTokens } from "../change";
 import { TxBuildError } from "../errors";
 import { outputSize } from "../fee";
-import { spend } from "../parts/inputs";
 import { output } from "../parts/output";
 import { validity } from "../parts/scalars";
 import { plainUtxo } from "../parts/utxo";
+import { spenderOf } from "../payer";
 
 // One consolidation step for a step whose build failed by its selection: a transaction that
 // spends the UTxOs of the payer that build selected, as many as fit, and the change of the step
@@ -101,16 +108,6 @@ const uintBytes = (n: bigint | number) => {
 const bytesBytes = (length: number) => (length < 24 ? 1 : 2) + length;
 
 /**
- * Whether a step's failed build is one consolidation serves: TX_TOO_LARGE raised by balancing
- * because of what selection added (`details.cause: "selection"`), and not in a sweep
- * (`sendAllTo`). Never for `"parts"` or another error.
- */
-export const isConsolidable = (error: unknown): boolean =>
-  TxBuildError.is(error, "TX_TOO_LARGE") &&
-  error.details.cause === "selection" &&
-  oversizedRoundOf(error) !== undefined;
-
-/**
  * The out refs the parts name: those they spend, read (reference inputs and reference scripts)
  * or put up as collateral, as `txHash#index` with the hash in lower case
  */
@@ -134,8 +131,15 @@ export const namedByParts = (parts: readonly TxPart[]): Set<string> => {
   return named;
 };
 
-/** The validity part of a consolidation step: the end of the served step's interval alone */
-const endOf = (part: ValidityPart | undefined): TxPart | undefined => {
+/**
+ * The validity part of a consolidation step that spends these: the end of the served step's
+ * interval alone, and all of it when a native script locks one, which may ask for a lower bound too
+ */
+const intervalOf = (
+  part: ValidityPart | undefined,
+  spends: readonly SpendPart[],
+): TxPart | undefined => {
+  if (spends.some(({ witness }) => witness.type === "native")) return part;
   if (part?.until !== undefined) return validity({ until: part.until });
   if (part?.invalidHereafter !== undefined)
     return validity({ invalidHereafter: BigInt(part.invalidHereafter) });
@@ -261,18 +265,19 @@ const sizeModel = (
 };
 
 /**
- * One consolidation step for a step whose build failed by its selection: a transaction that
- * spends UTxOs of the payer that build selected, in the order selection took them, and the
- * change of the step before it when one is given, and gives all of it back to the payer's change
- * address: tokens the served step does not need in outputs of their own, the rest as change. It
- * spends as many of those UTxOs as fit a transaction: the count is estimated, and a build that
- * does not fit is made again with fewer, each time strictly fewer, until one fits; the first that
- * fits is the step. It never spends a UTxO the served step's parts name, one `canSelect` refuses
- * (or throws for), one a transaction of `after` spends, one that is not the payer's or not locked
- * by a key, one the served step's failed build put up as collateral, nor one a transaction of
- * `readers` reads or puts up as collateral. The build selects
- * nothing, not even the change of `after`: the fee comes from the step's own inputs, and the step
- * ends when the served step ends, as its validity part in `parts` says. Nothing is signed or sent.
+ * One consolidation step for a step whose build failed by its selection: a transaction that spends
+ * UTxOs of the payer that build selected, in the order selection took them, and the change of the
+ * step before it when one is given, and gives all of it back to the payer's change address: tokens
+ * the served step does not need in outputs of their own, the rest as change. It spends as many of
+ * those UTxOs as fit a transaction: the count is estimated, and a build that does not fit is made
+ * again with fewer, each time strictly fewer, until one fits; the first that fits is the step. It
+ * never spends a UTxO the served step's parts name, one `canSelect` refuses (or throws for), one a
+ * transaction of `after` spends, one that is not the payer's, nor locked by a key or by a native
+ * script the payer gave the witness of (a Plutus script is asked for what the step itself does),
+ * one the served step's failed build put up as collateral, nor one a transaction of `readers` reads
+ * or puts up as collateral. The build selects nothing, not even the change of `after`: the fee
+ * comes from the step's own inputs, and the step ends when the served step ends, as its validity
+ * part in `parts` says. Nothing is signed or sent.
  * @throws the served step's error when it is not consolidable, or when no UTxO it selected may
  *   be spent by a consolidation step, or one may and the step would change nothing
  * @throws TxBuildError TX_TOO_LARGE (`cause: "parts"`) when one input alone does not fit;
@@ -290,6 +295,8 @@ export const buildConsolidation = async (
   const round = oversizedRoundOf(error)!;
   const params = await internals(builder).loadParams();
   const { changeAddress } = payer.snapshot;
+  // Asked about what the served step selected, and the change of a step
+  const spendOf = spenderOf(payer.spends, () => true);
 
   // The payer's UTxOs as the transactions of `after` leave them, its change among them: none
   // that a transaction of `after` spends
@@ -314,19 +321,18 @@ export const buildConsolidation = async (
   const allowed = (utxo: Utxo) => {
     if (options.canSelect === undefined) return true;
     try {
-      return options.canSelect(plainUtxo(utxo)) === true;
+      return answerOf(options.canSelect, plainUtxo(utxo), "payment") !== false;
     } catch {
       return false;
     }
   };
   /** Whether the step may spend a UTxO of the payer */
-  const spendable = (key: string, utxo: Utxo) =>
-    !named.has(key) &&
-    !putUp.has(key) &&
-    !held.has(key) &&
-    key !== standKey &&
-    isKeyLocked(utxo) &&
-    allowed(utxo);
+  const spendable = (key: string, utxo: Utxo) => {
+    if (named.has(key) || putUp.has(key) || held.has(key) || key === standKey)
+      return false;
+    const part = spendOf(utxo);
+    return part && part.witness.type !== "plutus" && allowed(utxo);
+  };
 
   const candidates: Utxo[] = [];
   const seen = new Set<string>();
@@ -353,8 +359,8 @@ export const buildConsolidation = async (
   )
     throw error;
 
-  const end = endOf(
-    parts.find((part): part is ValidityPart => part.kind === "validity"),
+  const served = parts.find(
+    (part): part is ValidityPart => part.kind === "validity",
   );
   const source: PayerSource = {
     form: "snapshot",
@@ -364,12 +370,14 @@ export const buildConsolidation = async (
   const build = (count: number) => {
     const inputs = candidates.slice(0, count);
     const spent = standOn === undefined ? inputs : [standOn, ...inputs];
+    const spends = spent.map((utxo) => spendOf(plainUtxo(utxo))!);
+    const interval = intervalOf(served, spends);
     return internals(builder).buildList(
       source,
       [
-        ...spent.map((utxo) => spend.pubKey({ utxo: plainUtxo(utxo) })),
+        ...spends,
         ...parkedOutputs(spent, needed, changeAddress, params),
-        ...(end === undefined ? [] : [end]),
+        ...(interval === undefined ? [] : [interval]),
       ],
       {
         after,

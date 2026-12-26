@@ -24,13 +24,13 @@ import {
   TxBuildError,
   validity,
 } from "../../../src/tx-builder";
-import { oversizedRoundOf } from "../../../src/tx-builder/balance";
+import {
+  isConsolidable,
+  oversizedRoundOf,
+} from "../../../src/tx-builder/balance";
 import { outputMinCoin } from "../../../src/tx-builder/fee";
 import { plainUtxo } from "../../../src/tx-builder/parts/utxo";
-import {
-  buildConsolidation,
-  isConsolidable,
-} from "../../../src/tx-builder/plan/consolidate";
+import { buildConsolidation } from "../../../src/tx-builder/plan/consolidate";
 import {
   addValues,
   toValuePrototype,

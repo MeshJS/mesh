@@ -124,7 +124,10 @@ const scripted = () =>
 
 let nextLock = 0;
 /** A spend of an always-succeeding script's output, which pays for its transaction */
-const scriptSpend = (lovelace = ada(10)) =>
+const scriptSpend = (
+  lovelace = ada(10),
+  exUnits?: { mem: number; steps: number },
+) =>
   spend.plutus({
     utxo: {
       txHash: (0xc0 + ++nextLock).toString(16).repeat(32),
@@ -134,7 +137,7 @@ const scriptSpend = (lovelace = ada(10)) =>
       datum: unitInline,
     },
     script: plutusScript,
-    redeemer: { data: mConStr0([]) },
+    redeemer: { data: mConStr0([]), ...(exUnits && { exUnits }) },
   });
 
 /** Too small to be collateral: less than any fee calls for */
@@ -552,6 +555,39 @@ describe("TxBuilder: the collateral fallback", () => {
     expect(getCollateral).not.toHaveBeenCalled();
     expect(built.collateral).toBeUndefined();
   });
+
+  it.each([
+    {
+      refusal: "a fee given that is too low",
+      code: "FEE_TOO_LOW" as const,
+      parts: () => [scriptSpend()],
+      options: { fee: 100_000n },
+    },
+    {
+      refusal: "too little for the fee, the total collateral stated",
+      code: "INSUFFICIENT_FUNDS" as const,
+      parts: () => [
+        scriptSpend(ada(10), { mem: 1000, steps: 2000 }),
+        output({ address: recipient, value: { lovelace: ada(10) } }),
+        collateralReturn({ address: wallet, totalCollateral: ada(2) }),
+      ],
+      options: {},
+    },
+  ])(
+    "does not call when no collateral mends what the transaction is refused for: $refusal",
+    async ({ code, parts, options }) => {
+      const getCollateral = answering([asCbor(reserve)]);
+      await expectCode(
+        () =>
+          scripted().build(parts(), {
+            payer: cip30([dust], { getCollateral }),
+            ...options,
+          }),
+        code,
+      );
+      expect(getCollateral).not.toHaveBeenCalled();
+    },
+  );
 
   it("does not call a wallet that answers its change address in bech32", async () => {
     const getCollateral = answering([asCbor(reserve)]);

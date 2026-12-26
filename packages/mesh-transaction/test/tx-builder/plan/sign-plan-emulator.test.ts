@@ -29,6 +29,7 @@ import { hashSigner, keysSigner, testKey } from "../hash-signer-util";
 import {
   builderOf,
   caught,
+  FAST,
   pay,
   submitterOf,
   walletOf,
@@ -124,6 +125,29 @@ describe.each(VALIDATORS)("signing a plan (%s)", (v) => {
     await plan.run();
     expect(plan.status).toBe("final");
     expect(paidTo(emulator, bob)).toEqual([3n * ADA]);
+  });
+
+  it("sign() with nobody to ask is MISSING_SIGNATURES while an input at a Byron address has no witness", async () => {
+    const { emulator, builder, wallet, address } = await stepSetup(v);
+    const byron =
+      "FHnt4NL7yPY7oKec5BLjRcXCP2L5Uq7VjaYL8gaXQkR5cevVGQfaY8QU2SGBy9M";
+    const old = emulator.fund(byron, { lovelace: 20n * ADA });
+    // A payer that signs nothing
+    const { utxos } = await builder.readPayer(address);
+    const payer = { changeAddress: address, utxos };
+    const plan = await builder.plan(
+      [spend.pubKey({ utxo: old }), payTo(alice, 5n * ADA)],
+      { payer },
+    );
+    expect(plan.step("main").signers.byronAddresses).toEqual([byron]);
+    await plan.sign({ signers: wallet });
+    expect(missingKeys(plan)).toEqual({ main: [] });
+    const error = await caught(plan.sign());
+    expectCode(error, "MISSING_SIGNATURES");
+    expect(error.details.missing).toEqual([]);
+    expect(error.message).toContain(
+      "without the bootstrap witness of that address",
+    );
   });
 
   it("takes a co-signer's witnesses through addWitnesses, each on the step whose body it verifies against; missing per step; nothing sent before", async () => {
@@ -798,6 +822,211 @@ describe.each(VALIDATORS)(
         expect(calls).toBe(1);
       },
     );
+  },
+);
+
+describe.each(VALIDATORS)(
+  "a plan on TxEmulator: a step that native scripts alone guard (%s)",
+  (v) => {
+    beforeAll(() => Crypto.ready());
+
+    /** Two of three keys open the script; it holds enough to pay for the step by itself */
+    const guarded = async (options: Parameters<typeof stepSetup>[1] = {}) => {
+      const context = await stepSetup(v, options);
+      const keys = [testKey(), testKey(), testKey()] as const;
+      const script: NativeScript = {
+        type: "atLeast",
+        required: 2,
+        scripts: keys.map(({ keyHash }) => ({ type: "sig", keyHash })),
+      };
+      const locked = context.emulator.fund(
+        context.builder.scriptAddress(script),
+        { lovelace: 20n * ADA },
+      );
+      const sends = () => context.provider.control.count("submitTx");
+      return {
+        ...context,
+        keys,
+        parts: [spend.native({ utxo: locked, script }), pay()],
+        sends,
+      };
+    };
+
+    it("run() asks the call's signers for its keys, and sends it once they satisfy the script", async () => {
+      const { builder, wallet, parts, keys, sends } = await guarded();
+      const plan = await builder.plan(parts, { payer: wallet });
+      expect(statuses(plan)).toEqual({ main: "signed" });
+      expect(missingKeys(plan)).toEqual({ main: [] });
+
+      const first = keysSigner("object", keys[0]);
+      const error = (await caught(
+        plan.run({ signers: first.signer }),
+      )) as TxPlanError<"MISSING_SIGNATURES">;
+      expectCode(error, "MISSING_SIGNATURES");
+      expect(error.step).toBe("main");
+      expect(error.details.missing).toEqual([]);
+      expect(sends()).toBe(0);
+      expect(first.requests).toHaveLength(1);
+      expect(first.requests[0]!.keys).toEqual(
+        keys.map(({ keyHash }) => ({ keyHash, roles: ["nativeScript"] })),
+      );
+      // What it gave is kept, and the step still takes signatures
+      expect(recordedKeys(plan)).toEqual([keys[0].keyHash]);
+
+      const second = keysSigner("object", keys[1]);
+      await plan.run({ signers: second.signer });
+      expect(plan.status).toBe("final");
+      expect(sends()).toBe(1);
+      expect(await signedBy(plan.step("main").signedTx!)).toEqual(
+        [keys[0].keyHash, keys[1].keyHash].sort(),
+      );
+    });
+
+    it("run() asks nobody for a key the script can do without", async () => {
+      const { builder, wallet, parts, keys } = await guarded();
+      const plan = await builder.plan(parts, { payer: wallet });
+      const { tx, txHash } = plan.step("main");
+      await plan.addWitnesses(
+        witnessSetOf(...[keys[1], keys[2]].map((key) => key.answer(txHash))),
+      );
+      expect(plan.step("main").tx).toBe(tx);
+      const third = keysSigner("object", keys[0]);
+      await plan.run({ signers: third.signer });
+      expect(plan.status).toBe("final");
+      expect(third.requests).toEqual([]);
+    });
+
+    it("run() asks the payer when the call names no signer, as for a key the step needs", async () => {
+      const { emulator, builder, wallet, sends } = await guarded();
+      const script: NativeScript = {
+        type: "sig",
+        keyHash: await keyOf(wallet),
+      };
+      const locked = emulator.fund(builder.scriptAddress(script), {
+        lovelace: 20n * ADA,
+      });
+      const parts = [spend.native({ utxo: locked, script }), pay()];
+      const plan = await builder.plan(parts, { payer: wallet });
+      expect(plan.step("main").signers.keyHashes).toEqual([]);
+      await plan.run();
+      expect(plan.status).toBe("final");
+      expect(sends()).toBe(1);
+      // Nobody to ask
+      const other = await stepSetup(v);
+      const address = other.builder.scriptAddress(script);
+      other.emulator.fund(address, { lovelace: 20n * ADA });
+      const [utxo] = (await other.builder.readPayer(address)).utxos;
+      const unsigned = await other.builder.plan(
+        [spend.native({ utxo: utxo!, script }), pay()],
+        { payer: address },
+      );
+      expectCode(await caught(unsigned.run()), "MISSING_SIGNATURES");
+      expect(other.provider.control.count("submitTx")).toBe(0);
+      await unsigned.run({ signers: wallet });
+      expect(unsigned.status).toBe("final");
+    });
+
+    it("sign() with nobody to ask passes a step whose script has what it asks for", async () => {
+      const { builder, wallet, parts, keys } = await guarded();
+      const { utxos } = await builder.readPayer(wallet);
+      // A payer that signs nothing
+      const payer = { changeAddress: await wallet.getChangeAddress(), utxos };
+      const plan = await builder.plan([...parts], { payer });
+      const signedByFirst = async (count: number) => {
+        const { txHash } = plan.step("main");
+        await plan.addWitnesses(
+          witnessSetOf(
+            ...keys.slice(0, count).map((key) => key.answer(txHash)),
+          ),
+        );
+      };
+      for (const count of [0, 1]) {
+        if (count > 0) await signedByFirst(count);
+        const error = await caught(plan.sign());
+        expectCode(error, "MISSING_SIGNATURES");
+        expect(error.message).toContain(
+          "a native script of the step asks for more signatures than it has",
+        );
+      }
+      await signedByFirst(2);
+      expect(await plan.sign()).toBe(plan);
+      await plan.run();
+      expect(plan.status).toBe("final");
+    });
+
+    it("run() waits for a step another party sent, whose script's signatures this copy lacks", async () => {
+      const { emulator, provider, builder, wallet, parts, keys, sends } =
+        await guarded({
+          builder: { planDefaults: { ...FAST, confirmations: 3 } },
+        });
+      const [mine, theirs] = keys.map(
+        (key) => keysSigner("object", key).signer,
+      );
+      const plan = await builder.plan(parts, { payer: wallet });
+      await plan.sign({ signers: mine! });
+      const other = await builder.resume(
+        JSON.parse(JSON.stringify(plan)) as string,
+      );
+      await other.sign({ signers: theirs! });
+      const before = emulator.fork();
+      await other.run({ waitFor: "sent" });
+      await plan.refresh();
+      expect(statuses(plan)).toEqual({ main: "included" });
+
+      // The block is rolled back: the step was sent, and not by this copy
+      provider.control.target = before;
+      await plan.refresh();
+      expect(statuses(plan)).toEqual({ main: "sent" });
+      const sent = sends();
+      const waiting = { timeoutMs: 200 };
+      expectCode(await caught(plan.run(waiting)), "CONFIRM_TIMEOUT");
+      expectCode(
+        await caught(plan.run({ ...waiting, signers: mine! })),
+        "CONFIRM_TIMEOUT",
+      );
+      expect(sends()).toBe(sent);
+      expect(statuses(plan)).toEqual({ main: "sent" });
+      // It takes the signature it lacks, and then sends the step itself
+      await plan.run({ signers: theirs! });
+      expect(sends()).toBe(sent + 1);
+      expect(statuses(plan)).toEqual({ main: "included" });
+    });
+
+    it("run() leaves to the ledger a script that fails whoever signs", async () => {
+      const { emulator, builder, wallet, keys } = await guarded();
+      const script: NativeScript = {
+        type: "all",
+        scripts: [
+          { type: "sig", keyHash: keys[0].keyHash },
+          { type: "after", slot: String(emulator.slot - 10) },
+        ],
+      };
+      const locked = emulator.fund(builder.scriptAddress(script), {
+        lovelace: 20n * ADA,
+      });
+      // No lower bound is stated
+      const plan = await builder.plan(
+        [spend.native({ utxo: locked, script }), pay()],
+        { payer: wallet },
+      );
+      await plan.sign({ signers: keysSigner("object", keys[0]).signer });
+      expectCode(await caught(plan.run()), "REJECTED");
+    });
+
+    it("a transaction given built is not sent either before its script is satisfied", async () => {
+      const { builder, wallet, parts, keys, sends } = await guarded();
+      const built = await builder.build(parts, { payer: wallet });
+      const plan = await builder.plan({ main: built }, { payer: wallet });
+      expectCode(
+        await caught(
+          plan.run({ signers: keysSigner("object", keys[2]).signer }),
+        ),
+        "MISSING_SIGNATURES",
+      );
+      expect(sends()).toBe(0);
+      await plan.run({ signers: keysSigner("object", keys[0]).signer });
+      expect(plan.status).toBe("final");
+    });
   },
 );
 

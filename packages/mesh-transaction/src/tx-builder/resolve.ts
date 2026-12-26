@@ -66,6 +66,12 @@ export type ResolveContext = {
    * stays as given
    */
   unread?: ReadonlySet<string>;
+  /**
+   * What the transactions before this one withdraw: reward addresses with lovelace. An account
+   * holds nothing after them, though the provider still answers with that very balance; another
+   * balance is what it has received since
+   */
+  withdrawn?: readonly (readonly [rewardAddress: string, lovelace: string])[];
   /** Told of the answers of the provider, placed by their out refs, before any is read whole */
   onPlaced?: (placed: readonly PlacedUtxos[]) => void;
 };
@@ -277,13 +283,16 @@ const fetchMissing = async (
   }
 };
 
-const lookup = (ctx: ResolveContext, input: TransactionInputPrototype) =>
+/** What a part that names outputs is filled in from: the outputs known by then */
+type LookupContext = Pick<ResolveContext, "known" | "unread">;
+
+const lookup = (ctx: LookupContext, input: TransactionInputPrototype) =>
   ctx.known.get(outRefString(input))!;
 
 const resolveScript = <T extends NativeScriptSource | PlutusScriptSource>(
   part: TxPart,
   source: T,
-  ctx: ResolveContext,
+  ctx: LookupContext,
 ): T => {
   if (source.type !== "reference") return source;
   if (!source.utxo && ctx.unread?.has(outRefString(source.input)))
@@ -335,7 +344,7 @@ const depositOf = (
   return BigInt(value).toString();
 };
 
-const resolveSpend = (part: SpendPart, ctx: ResolveContext): SpendPart => {
+const resolveSpend = (part: SpendPart, ctx: LookupContext): SpendPart => {
   const utxo = part.utxo ?? lookup(ctx, part.input);
   const partCtx = ctxOf(part);
   const { witness } = part;
@@ -470,7 +479,10 @@ export const resolveValidity = (
  * A script withdrawal without a reward address, with the script's own reward address on the
  * network; it comes from the hash the part holds. Any other part is returned as it is.
  */
-const withRewardAddress = (part: TxPart, network: NetworkConfig): TxPart => {
+export const withRewardAddress = (
+  part: TxPart,
+  network: NetworkConfig,
+): TxPart => {
   if (part.kind !== "withdrawal" || part.rewardAddress !== undefined)
     return part;
   const { witness } = part as WithdrawalPart & {
@@ -503,10 +515,29 @@ const rewardBalance = (info: unknown): string => {
   return BigInt(rewards as string | number | bigint).toString();
 };
 
-/** The reward balances of the stake addresses whose whole balance is withdrawn */
+/**
+ * What is left of a reward balance after the transactions before this one: nothing when one of
+ * them withdrew just that much, as a withdrawal takes all an account holds; else all of it,
+ * received since
+ */
+const leftOfBalance = (
+  address: string,
+  balance: string,
+  { withdrawn }: Pick<ResolveContext, "withdrawn">,
+): string =>
+  withdrawn?.some(
+    ([from, lovelace]) => from === address && lovelace === balance,
+  )
+    ? "0"
+    : balance;
+
+/**
+ * The reward balances of the stake addresses whose whole balance is withdrawn, after the
+ * transactions before this one
+ */
 const fetchRewardBalances = async (
   parts: readonly TxPart[],
-  ctx: Pick<ResolveContext, "provider">,
+  ctx: Pick<ResolveContext, "provider" | "withdrawn">,
 ): Promise<Map<string, string>> => {
   const addresses = new Set<string>();
   for (const part of parts)
@@ -535,13 +566,40 @@ const fetchRewardBalances = async (
         throw failed(error);
       }
       try {
-        balances.set(address, rewardBalance(info));
+        balances.set(address, leftOfBalance(address, rewardBalance(info), ctx));
       } catch (error) {
         throw failed(error);
       }
     }),
   );
   return balances;
+};
+
+/** Whether a part spends by a native script it names by out ref alone, not looked up yet */
+const lacksNativeScript = ({ witness }: SpendPart) =>
+  witness.type === "native" &&
+  witness.script.type === "reference" &&
+  witness.script.utxo === undefined;
+
+/**
+ * Parts that spend, with the native scripts they name by out ref looked up as `resolveParts` does:
+ * whether such a script holds in a validity interval is told by the script alone. The very list
+ * given when it lacks none
+ * @param known Makes the UTxOs known without a request, by out ref; not called when none is lacking
+ * @throws TxBuildError as `resolveParts`
+ */
+export const withNativeScripts = async (
+  spends: readonly SpendPart[],
+  provider: IFetcher | undefined,
+  known: () => Map<string, Utxo>,
+): Promise<readonly SpendPart[]> => {
+  const lacking = spends.filter(lacksNativeScript);
+  if (lacking.length === 0) return spends;
+  const ctx = { known: known(), ...(provider && { provider }) };
+  await fetchMissing(lacking, ctx);
+  return spends.map((part) =>
+    lacksNativeScript(part) ? freeze(resolveSpend(part, ctx)) : part,
+  );
 };
 
 /**
@@ -611,10 +669,16 @@ export const resolveParts = async (
           witness: resolveWitness(part, part.witness, ctx),
         } as TxPart);
       case "withdrawal": {
-        rewardCredential(ctxOf(part), part.rewardAddress!);
+        const address = part.rewardAddress!;
+        rewardCredential(ctxOf(part), address);
+        // One the transaction may do without is left out when a stated amount is withdrawn already
+        const stated =
+          part.amount !== undefined && part.when === "needed"
+            ? leftOfBalance(address, part.amount, ctx)
+            : part.amount;
         return freeze({
           ...part,
-          amount: part.amount ?? balances.get(part.rewardAddress!)!,
+          amount: stated ?? balances.get(address)!,
           witness: resolveWitness(part, part.witness, ctx),
         });
       }

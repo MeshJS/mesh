@@ -14,8 +14,8 @@ export type TxBuildErrorCode =
   /** Two parts claim what a transaction holds only once: an input, a policy, a voter, ... */
   | "DUPLICATE_PART"
   /**
-   * Collateral inputs that cannot cover the total collateral, or that hold native assets in a
-   * build without a collateral return
+   * Collateral inputs that cannot cover the total collateral, that hold native assets in a build
+   * without a collateral return, or that are more than `maxCollateralInputs`
    */
   | "INVALID_COLLATERAL"
   /** Something has to be looked up, and the builder has no provider */
@@ -69,11 +69,15 @@ export type TxBuildErrorCode =
   | "INVALID_REDEEMER"
   /** A key guard whose hash is the hash of one of the transaction's scripts */
   | "INVALID_GUARD"
-  /** `coinSelection` returned an out ref that names no candidate */
+  /**
+   * `coinSelection` or `collateralSelection` returned an out ref that names no candidate, the
+   * latter put up more UTxOs than a transaction takes, or `changeSelection` divided the change in
+   * a way that cannot be done
+   */
   | "INVALID_SELECTION"
   /** The call's `signal` aborted it */
   | "ABORTED"
-  /** A part holds a redeemer function, which cannot be written as data */
+  /** A part holds a function for its redeemer or its datum, which cannot be written as data */
   | "NOT_SERIALIZABLE"
   /** Reading the payer from a wallet failed */
   | "WALLET_FAILED"
@@ -166,7 +170,19 @@ export type InsufficientFundsDetails = {
     /** The payer's UTxOs, with the change of `after` transactions that joins them */
     given: number;
     selectable: number;
+    /** Those a script locks that are not given as the part that spends them */
     scriptLocked: number;
+    /**
+     * Those given so whose native script does not hold in the transaction's validity interval,
+     * whoever signs
+     */
+    timeLocked: number;
+    /**
+     * Those given so whose part reads the script from an output that is not there for the
+     * transaction: one of `after`, or another step of the plan, spends it, or only a later step
+     * makes it
+     */
+    scriptMissing: number;
     excludedByFilter: number;
     readByParts: number;
     /** The payer's UTxOs that a transaction given in `after` spends */
@@ -250,7 +266,23 @@ export type TxBuildErrorDetails = {
       | "invalidData";
     ref?: string;
   };
-  INVALID_SELECTION: { utxo: OutRef };
+  /**
+   * - `notACandidate`: `coinSelection` or `collateralSelection` returned the out ref of no
+   *   candidate;
+   * - `tooManyCollateral`: `collateralSelection` put up more UTxOs than `max`, what
+   *   `maxCollateralInputs` leaves beside the given ones;
+   * - `noSuchOutput`: `changeSelection` named an output the parts do not make;
+   * - `beyondChange`: `changeSelection` set apart more of a token than the change holds;
+   * - `payerFunds`: `changeSelection` sent the rest to another address than the payer's change
+   *   address, and something of the payer that no part names pays: inputs that were selected or
+   *   that a plan put there, or rewards withdrawn because they were needed
+   */
+  INVALID_SELECTION:
+    | { reason: "notACandidate"; utxo: OutRef }
+    | { reason: "tooManyCollateral"; count: number; max: number }
+    | { reason: "noSuchOutput"; output: string | number }
+    | { reason: "beyondChange"; unit: string; missing: bigint }
+    | { reason: "payerFunds"; address: string };
   /** The provider's method that failed */
   PROVIDER_FAILED: { operation: string };
   /** `scriptHash`: a key guard whose hash is the hash of one of the transaction's scripts */
@@ -295,7 +327,9 @@ export type TxPlanErrorCode =
    * holds a signature that is not of its body
    */
   | "INVALID_WITNESS"
-  /** Keys the transaction needs have not signed it */
+  /**
+   * Keys the transaction needs have not signed it, or not enough of those a native script asks for
+   */
   | "MISSING_SIGNATURES"
   /** Nothing to submit the transaction with: neither the call, the builder nor its provider */
   | "MISSING_SUBMITTER"
@@ -415,7 +449,11 @@ export type TxPlanErrorDetails = {
     keyHash?: string;
   };
   NOT_YET_VALID: { waitMs: number };
-  /** Every key whose signature is missing, with the roles it is needed in */
+  /**
+   * Every key whose signature is missing, with the roles it is needed in; none when only a native
+   * script lacks signatures, as which of its keys sign is its choice, or a Byron address its
+   * bootstrap witness
+   */
   MISSING_SIGNATURES: { missing: RequiredKey[] };
   /**
    * `reason` and `status`: what the submitter's error says of the failure, read from its fields

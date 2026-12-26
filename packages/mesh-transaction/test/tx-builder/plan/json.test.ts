@@ -263,6 +263,7 @@ const everyPart = (): TxPart[] => [
   mint.plutus({ script: plutus, redeemer, assets: { "01": 5n } }),
   withdrawal.pubKey({ rewardAddress: keyStake, amount: 0n }),
   withdrawal.pubKey({ rewardAddress: keyStake, amount: "all" }),
+  withdrawal.pubKey({ rewardAddress: keyStake, amount: "all", when: "needed" }),
   withdrawal.plutus({ script: plutus, redeemer, amount: 1_000n }),
   withdrawal.native({ script: nativeAll, amount: "all" }),
   guard.pubKey({ keyHash: keyHashHex(1), label: "approver" }),
@@ -572,19 +573,32 @@ describe("the encoding of parts", () => {
   });
 
   it("refuses a part kind, a member or a form it does not know, naming it", () => {
-    const [out, plutusSpend] = encodeParts([
+    const [out, plutusSpend, rewards] = encodeParts([
       output({ address: recipient, value: { lovelace: 2_000_000n } }),
       spend.plutus({
         utxo: utxoAt(2, plutusAddress, { datum: unitInline }),
         script: plutus,
         redeemer,
       }),
+      withdrawal.pubKey({
+        rewardAddress: keyStake,
+        amount: "all",
+        when: "needed",
+      }),
     ]) as any[];
+    expect(rewards.when).toBe("needed");
+    for (const when of ["always", true])
+      expect(() => decodeParts([{ ...rewards, when }])).toThrow(
+        /parts\[0\]\.when is .*, not "needed"/,
+      );
     expect(() => decodeParts([{ ...out, kind: "split" }])).toThrow(
       /parts\[0\]: the part kind "split"/,
     );
-    expect(() => decodeParts([{ ...out, change: true }])).toThrow(
-      /parts\[0\]\.change, a member this library does not know/,
+    expect(() => decodeParts([{ ...out, split: true }])).toThrow(
+      /parts\[0\]\.split, a member this library does not know/,
+    );
+    expect(() => decodeParts([{ ...out, change: false }])).toThrow(
+      /parts\[0\]\.change is false, not true/,
     );
     expect(() => decodeParts([{ kind: "output" }])).toThrow(
       /parts\[0\]\.output is missing/,
@@ -985,6 +999,10 @@ describe("readPlan", () => {
         /steps\[0\]\.given\.options\.fee is "1\.5", not a decimal integer/,
       ],
       [
+        (json) => (json.steps[0].given.payerParts = false),
+        /steps\[0\]\.given\.payerParts is false, not true/,
+      ],
+      [
         (json) => (json.options.topUpCollateral = "false"),
         /options\.topUpCollateral is "false", not true or false/,
       ],
@@ -1022,8 +1040,8 @@ describe("readPlan", () => {
         /options\.changeSelection, a member this library does not know/,
       ],
       [
-        (json) => (json.steps[0].given.parts[0].change = true),
-        /steps\[0\]\.given\.parts\[0\]\.change, a member this library does not know/,
+        (json) => (json.steps[0].given.parts[0].split = true),
+        /steps\[0\]\.given\.parts\[0\]\.split, a member this library does not know/,
       ],
     ];
     for (const [change, message] of cases)

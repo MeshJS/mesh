@@ -53,7 +53,28 @@ export {
   type RequiredKeys,
   type TxWallet,
 } from "./payer";
-export type { SelectInputs, TxCollateral } from "./balance";
+export type { TxCollateral } from "./balance";
+export type {
+  CanSelect,
+  CoinSelector,
+  CollateralContext,
+  CollateralSelector,
+  PartOutput,
+  SelectCollateral,
+  SelectInputs,
+  SelectionContext,
+  SelectionPrice,
+  SelectionUse,
+  StrategyOptions,
+} from "./selection";
+export type {
+  ChangeAllocation,
+  ChangeContext,
+  ChangeOutput,
+  ChangeRest,
+  ChangeSelector,
+  SelectChange,
+} from "./change";
 export type { GovernanceDeposits } from "./resolve";
 export type { RequiredKey, SignerRole, TxSigners } from "./witnesses";
 export {

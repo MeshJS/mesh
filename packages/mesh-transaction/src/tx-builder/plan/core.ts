@@ -29,6 +29,12 @@ export const MAX_CONSOLIDATION_STEPS = MAX_STEPS - 1;
 export type StepGiven = {
   readonly parts: readonly (TxPart | LinkedPart)[];
   readonly options?: Readonly<Record<string, unknown>>;
+  /**
+   * The payer that pays for it, now or in a plan this one was made in place of, was given with
+   * parts that spend its UTxOs. The record does not hold them, and the payer's address alone could
+   * not spend what a script locks
+   */
+  readonly payerParts?: true;
 };
 
 /** One step as the state machine reads and writes it */
