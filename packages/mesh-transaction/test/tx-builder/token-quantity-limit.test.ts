@@ -4,7 +4,7 @@ import { Transaction, TxCBOR } from "@meshsdk/core-cst";
 
 import type { Utxo } from "../../src/tx-builder";
 import { output, TxBuilder, TxBuildError } from "../../src/tx-builder";
-import { bundleTokens } from "../../src/tx-builder/balance";
+import { bundleTokens } from "../../src/tx-builder/change";
 import { baseAddress } from "../test-util";
 import {
   builderOf,

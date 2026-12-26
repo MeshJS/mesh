@@ -14,6 +14,7 @@ import {
   UTxO,
 } from "@meshsdk/core";
 import {
+  keyHashToRewardAddress,
   resolvePlutusScriptAddress,
   Transaction,
   TxCBOR,
@@ -41,6 +42,7 @@ import {
   Utxo,
   UtxoInput,
   utxosAfter,
+  withdrawal,
 } from "../../src/tx-builder";
 import { feeForSize } from "../../src/tx-builder/fee";
 import {
@@ -251,7 +253,7 @@ describe("TxBuilder: after", () => {
     const tx3 = await buildWith(pay(5), {
       payer: snapshot(funds, change),
       after: tx1,
-      coinSelection: (_, given) => {
+      coinSelection: ({ candidates: given }) => {
         candidates = refsOf(given);
         return given;
       },
@@ -795,6 +797,61 @@ describe("TxBuilder: after", () => {
     expect(details.found.map((f) => [f.role, f.address])).toEqual(
       onMainnet.outputs.map((o) => ["utxo", o.address]),
     );
+  });
+});
+
+describe("TxBuilder: rewards that a transaction of after withdraws", () => {
+  const stake = keyHashToRewardAddress(keyHashHex(5), 0);
+  const otherStake = keyHashToRewardAddress(keyHashHex(6), 0);
+  const all = (rewardAddress = stake) =>
+    withdrawal.pubKey({ rewardAddress, amount: "all" });
+  /** A builder whose provider answers with these rewards for every account */
+  const answering = (rewards: string) =>
+    online({
+      ...failingProvider().provider,
+      fetchAccountInfo: async () => ({
+        active: true,
+        balance: "0",
+        rewards,
+        withdrawals: "0",
+      }),
+    } as unknown as IFetcher);
+  const withdrawn = (built: BuiltTxData) => built.prototype.body.withdrawals;
+  const first = () =>
+    buildWith([pay(5), all()], { payer: snapshot(owned(10)) }, answering("7"));
+
+  it("are gone, though the provider still lists them", async () => {
+    const tx1 = await first();
+    expect(withdrawn(tx1)).toEqual({ [stake]: "7" });
+    // Built here, and read from its bytes alone
+    for (const after of [tx1, { ...tx1, prototype: {} } as never])
+      expect(
+        withdrawn(
+          await buildWith(
+            [pay(5), all(), all(otherStake)],
+            { payer: snapshot(owned(10)), after },
+            answering("7"),
+          ),
+        ),
+      ).toEqual({ [stake]: "0", [otherStake]: "7" });
+  });
+
+  it("are what the provider lists once it lists another balance", async () => {
+    const tx2 = await buildWith(
+      [pay(5), all()],
+      { payer: snapshot(owned(10)), after: await first() },
+      answering("8"),
+    );
+    expect(withdrawn(tx2)).toEqual({ [stake]: "8" });
+  });
+
+  it("are as stated when a part states them", async () => {
+    const tx2 = await buildWith(
+      [pay(5), withdrawal.pubKey({ rewardAddress: stake, amount: 7n })],
+      { payer: snapshot(owned(10)), after: await first() },
+      answering("7"),
+    );
+    expect(withdrawn(tx2)).toEqual({ [stake]: "7" });
   });
 });
 

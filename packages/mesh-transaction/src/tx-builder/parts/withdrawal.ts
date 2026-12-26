@@ -30,7 +30,8 @@ type Credential = ReturnType<typeof rewardCredential>;
 export interface WithdrawalParams extends PartParams {
   /**
    * Lovelace to withdraw, which must be the whole reward balance; `"all"` looks the balance up
-   * before assembly. With a script credential, `0n` runs the script without withdrawing anything
+   * before assembly, and is nothing once an earlier step of the plan or a transaction of `after`
+   * has withdrawn it. With a script credential, `0n` runs the script without withdrawing anything
    */
   amount: bigint | "all";
 }
@@ -39,6 +40,15 @@ export interface WithdrawalParams extends PartParams {
 export interface WithdrawalPubKeyParams extends WithdrawalParams {
   /** The stake address, in bech32 or hex */
   rewardAddress: string;
+  /**
+   * `"needed"`: the transaction has the withdrawal only when it cannot be made without it: when the
+   * payer's UTxOs, those `canSelect` answers `"last"` for left out, do not pay, or as many of them
+   * as it takes do not fit. As collateral those UTxOs are put up first. Several are taken in the
+   * order of the parts, each added to those before it, and an empty account never. Nor is one taken
+   * when an output with `change: true` is at another address than the payer's change address: the
+   * rewards would go there. Left out: the transaction always has it
+   */
+  when?: "needed";
 }
 
 /** What a script's withdrawal takes besides its script; its reward address may be left out */
@@ -139,8 +149,18 @@ export interface WithdrawalBuilders {
  * credential and the build derives the address on its network.
  */
 export const withdrawal: WithdrawalBuilders = {
-  pubKey: (params: WithdrawalPubKeyParams): WithdrawalPart =>
-    build(params, () => ({ type: "key" }), true),
+  pubKey: (params: WithdrawalPubKeyParams): WithdrawalPart => {
+    const part = build(params, () => ({ type: "key" }), true);
+    const { when } = params;
+    if (when === undefined) return part;
+    if (when !== "needed")
+      fail(
+        partContext("withdrawal", params),
+        "INVALID_VALUE",
+        `invalid when ${shownValue(when)}: expected "needed", or none for a withdrawal the transaction always has`,
+      );
+    return freeze({ ...part, when });
+  },
 
   native: (params: WithdrawalNativeParams): WithdrawalPart =>
     build(params, (ctx, credential) => ({

@@ -1,3 +1,5 @@
+import type { NetworkConfig } from "@meshsdk/common";
+
 import type {
   BuildEvent,
   BuildOptions,
@@ -18,6 +20,7 @@ import type {
   Utxo,
 } from "../parts/types";
 import type { Payer, PayerRead, PayerSource } from "../payer";
+import type { CanSelect, SelectionUse } from "../selection";
 import type { KeyWitness, KeyWitnessTags } from "../sign";
 import type {
   NewStep,
@@ -36,15 +39,23 @@ import type {
   StepParts,
 } from "./types";
 import { abortable } from "../abort";
-import { isKeyLocked } from "../balance";
+import {
+  answerOf,
+  goesElsewhere,
+  isConsolidable,
+  isKeyLocked,
+} from "../balance";
 import { BlindTx } from "../blind-tx";
 import {
   afterBound,
   flattenParts,
   isPartKind,
   ownAfterEntry,
+  PAYER_INPUTS,
   PLAN_UTXOS,
   readAfter,
+  selectionFor,
+  withdrawalsOf,
 } from "../builder";
 import { BuiltTx, isBuiltHere } from "../built-tx";
 import { knownEntries, knownEntryRefused, toKnownUtxos } from "../chain";
@@ -58,19 +69,16 @@ import {
   spend,
   toSpendDatum,
 } from "../parts/inputs";
-import { fail, freeze, withKnownHash } from "../parts/normalize";
+import { fail, freeze, outRefString, withKnownHash } from "../parts/normalize";
 import { validity } from "../parts/scalars";
 import { isLinkedPart } from "../parts/unresolved";
 import { plainUtxo, utxoCopy, utxoKey } from "../parts/utxo";
 import { changeAddressOf, givenPayerEntries, toPayerSource } from "../payer";
+import { withRewardAddress } from "../resolve";
 import { readTransactionItems } from "../sign";
 import { MAX_TX_BYTES, scanTransaction } from "../tx-scan";
 import { addValues, fromMultiAsset, negate, valueOf } from "../value";
-import {
-  buildConsolidation,
-  isConsolidable,
-  namedByParts,
-} from "./consolidate";
+import { buildConsolidation, namedByParts } from "./consolidate";
 import {
   advancePlan,
   emptyPlan,
@@ -281,6 +289,8 @@ const STEP_MEMBERS = new Set([
   "payer",
   "canSelect",
   "coinSelection",
+  "collateralSelection",
+  "changeSelection",
   "sendAllTo",
   "fee",
   "registeredPools",
@@ -304,6 +314,11 @@ export type StepInput = {
   readonly name: string;
   readonly parts: readonly (TxPart | LinkedPart)[];
   readonly options: StepOptions;
+  /**
+   * The out refs, as `txHash#index`, of the inputs a replan put among the parts: UTxOs of the
+   * payer that a replaced step spends, so that only one of the two can land
+   */
+  readonly guards?: readonly string[];
   /**
    * A transaction given built, as it was given; its bytes, read once: the text given, or the
    * object's `partialTx`; and the hash of its body when one is read from those bytes without a
@@ -472,6 +487,10 @@ const readStepForms = (
         options: {
           ...(options.sendAllTo !== undefined && {
             sendAllTo: options.sendAllTo,
+            // Given beside it for the one step there is: refused, as `build` refuses it
+            ...(options.changeSelection !== undefined && {
+              changeSelection: options.changeSelection,
+            }),
           }),
           ...(options.fee !== undefined && { fee: options.fee }),
         },
@@ -547,7 +566,7 @@ const readStepForms = (
     for (const member of Object.keys(step))
       if (!STEP_MEMBERS.has(member))
         throw invalidSteps(
-          `step ${JSON.stringify(name)} has the member ${JSON.stringify(member)}; a step takes parts, payer, canSelect, coinSelection, sendAllTo, fee, registeredPools, extraKeyWitnesses, topUpCollateral and collateralReturn`,
+          `step ${JSON.stringify(name)} has the member ${JSON.stringify(member)}; a step takes parts, payer, canSelect, coinSelection, collateralSelection, changeSelection, sendAllTo, fee, registeredPools, extraKeyWitnesses, topUpCollateral and collateralReturn`,
         );
     const { parts, ...own } = step as { parts: unknown } & StepOptions;
     return { name, parts: flatten(parts, name), options: own };
@@ -790,56 +809,51 @@ const standsOnTx = (part: TxPart, txHash: string) =>
 
 /**
  * The change of the step before, of the same payer, that this step spends when its parts spend
- * no output of that step: its first change output at the payer's change address, key-locked,
- * spent by no earlier step, not put up as collateral by the parts, and taken by `canSelect`.
- * Undefined when there is no step before or the parts spend an output of it; else, when no
- * change can be spent, why not
+ * no output of that step: as `freeChange` finds it, neither read nor put up as collateral by the
+ * parts. Undefined when there is no step before or the parts spend an output of it; else, when no
+ * change can be spent, or the step would send it to another address, why not
  */
 const changeToSpend = (
   parts: readonly TxPart[],
   previous: Pick<MadeStep, "name" | "built"> | undefined,
   changeAddress: string,
   earlier: readonly Pick<MadeStep, "name" | "built">[],
-  canSelect: ((utxo: Utxo) => boolean) | undefined,
+  canSelect: CanSelect | undefined,
 ): Utxo | { readonly none: string } | undefined => {
   if (previous === undefined) return undefined;
   if (parts.some((part) => spendsFrom(part, previous.built.txHash)))
     return undefined;
-  const putUp = new Set(
-    parts.flatMap((part) =>
-      part.kind === "collateral"
-        ? [`${part.input.transaction_id}#${part.input.index}`]
-        : [],
-    ),
-  );
-  return freeChange(
-    previous,
-    changeAddress,
-    earlier,
-    (output) => putUp.has(utxoKey(output)),
-    canSelect,
-  );
+  // All that is left goes to the output marked change: never what the payer has left from a step
+  // before, unless the output is the payer's
+  if (parts.some((part) => goesElsewhere(part, changeAddress)))
+    return {
+      none: `the output with change: true is at another address than the payer's change address, and would take the change of step ${JSON.stringify(previous.name)}`,
+    };
+  return freeChange(previous, changeAddress, earlier, parts, canSelect);
 };
 
 /**
- * The change of a step before, of the same payer, that a step may spend: its first change output
- * at the payer's change address, key-locked, spent by no earlier step, not `kept`, and taken by
- * `canSelect` when one is given; else why there is none
+ * The change of a step before, of the same payer, that a step with these parts may spend: a change
+ * output at the payer's change address, key-locked, spent by no earlier step, not named by the
+ * parts, and taken by `canSelect` when one is given; else why there is none. Of several, one to
+ * take last only when there is no other; then one that holds a reference script, which a
+ * transaction may read, only when there is no other; then the one with the most lovelace
  */
 const freeChange = (
   previous: Pick<MadeStep, "name" | "built">,
   changeAddress: string,
   earlier: readonly Pick<MadeStep, "name" | "built">[],
-  kept: (output: Utxo) => boolean,
-  canSelect: ((utxo: Utxo) => boolean) | undefined,
+  parts: readonly TxPart[],
+  canSelect: CanSelect | undefined,
 ): Utxo | { readonly none: string } => {
+  const named = namedByParts(parts);
   const spent = new Set(
     earlier.flatMap((step) => step.built.inputs.map((input) => utxoKey(input))),
   );
-  const selectable = (utxo: Utxo) => {
+  const answer = (utxo: Utxo) => {
     if (canSelect === undefined) return true;
     try {
-      return canSelect(plainUtxo(utxo)) === true;
+      return answerOf(canSelect, plainUtxo(utxo), "payment");
     } catch {
       return false;
     }
@@ -847,42 +861,29 @@ const freeChange = (
   const mine = previous.built.change.filter(
     (output) => output.address === changeAddress && isKeyLocked(output),
   );
-  const free = mine.filter(
-    (output) => !spent.has(utxoKey(output)) && !kept(output),
-  );
-  const change = free.find(selectable);
-  if (change !== undefined) return plainUtxo(change);
+  const free = mine
+    .filter(
+      (output) => !spent.has(utxoKey(output)) && !named.has(refKey(output)),
+    )
+    .sort((a, b) => {
+      const byScript = Number(Boolean(a.script)) - Number(Boolean(b.script));
+      if (byScript !== 0) return byScript;
+      const diff = b.value.lovelace - a.value.lovelace;
+      return diff === 0n ? 0 : diff > 0n ? 1 : -1;
+    });
+  const answers = free.map((output) => ({ output, answer: answer(output) }));
+  const change =
+    answers.find((each) => each.answer === true) ??
+    answers.find((each) => each.answer === "last");
+  if (change !== undefined) return plainUtxo(change.output);
   return {
     none:
       mine.length === 0
         ? "it leaves no change at the payer's change address"
         : free.length === 0
-          ? "its change is spent by an earlier step or put up as collateral by this one"
+          ? "its change is spent by an earlier step, or read or put up as collateral by this one"
           : "canSelect does not let its change through",
   };
-};
-
-/**
- * The change of the step before, of the same payer, that the first consolidation step made for
- * a step stands on when the step itself spends none of it: as `changeToSpend` finds it, out of
- * every output the step's parts spend, read or put up; undefined when there is none
- */
-const changeBefore = (
-  parts: readonly TxPart[],
-  previous: Pick<MadeStep, "name" | "built">,
-  changeAddress: string,
-  earlier: readonly Pick<MadeStep, "name" | "built">[],
-  canSelect: ((utxo: Utxo) => boolean) | undefined,
-): Utxo | undefined => {
-  const named = namedByParts(parts);
-  const found = freeChange(
-    previous,
-    changeAddress,
-    earlier,
-    (output) => named.has(utxoKey(output).toLowerCase()),
-    canSelect,
-  );
-  return "none" in found ? undefined : found;
 };
 
 /**
@@ -1453,11 +1454,12 @@ const stepBeforeOf = (
 };
 
 /**
- * Builds the steps given to `plan.add` on the plan as `base` records it: each payer is read
- * once; each step is built after every step of the plan and the steps of the call before it, in
- * the one loop of `makePlan`. The data options the plan records apply, unless the step has its
- * own; `canSelect` and `coinSelection` only as a step gives them. A step whose parts give no end
- * ends at the tip plus the plan's `ttlMs`
+ * Builds the steps given to `plan.add` on the plan as `base` records it: each payer is read once;
+ * each step is built after every step of the plan and the steps of the call before it, in the one
+ * loop of `makePlan`. The data options the plan records apply, unless the step has its own;
+ * `canSelect` as a step gives it; `coinSelection`, `collateralSelection` and `changeSelection` as a
+ * step gives them, else as the builder has them. A step whose parts give no end ends at the tip
+ * plus the plan's `ttlMs`
  * @throws as the build of a step throws, with the step's name at the start of its message
  */
 export const buildAddedSteps = async (
@@ -1594,7 +1596,9 @@ const guardsOf = (
         ? fillLinks([part], step.name, taken, [])
         : [part],
     );
-    return payer === undefined ? [] : [{ name: step.name, payer, parts }];
+    if (payer === undefined) return [];
+    const givesAway = parts.some((part) => goesElsewhere(part, payer));
+    return [{ name: step.name, payer, givesAway, parts }];
   });
   const parts = new Map<string, TxPart[]>();
   for (const guard of rootGuards(open, byPayer, steps).added)
@@ -1781,7 +1785,22 @@ export const buildReplan = async (
     const more = extra.get(step.name);
     if (more === undefined || more.length === 0) return step;
     for (const part of more) added.add(part);
-    return { ...step, parts: [...step.parts, ...more] };
+    const guards = more.flatMap((part) =>
+      part.kind === "spend" ? [outRefString(part.input)] : [],
+    );
+    if (
+      step.parts.some((part) =>
+        goesElsewhere(part, readOf(step).snapshot.changeAddress),
+      )
+    )
+      throw invalidSteps(
+        `step ${JSON.stringify(step.name)} has an output with change: true at another address than the payer's change address, which would take a UTxO of the payer: a step of the plan replaced may still land, and only a UTxO it spends, ${guards.join(", ")}, spent by this step too keeps it from paying a second time. Spend it in the step's parts if it may go there, or replace the plan once that step can no longer land`,
+      );
+    return {
+      ...step,
+      parts: [...step.parts, ...more],
+      guards,
+    };
   });
   const built = await buildSteps(builder, given, {
     before,
@@ -2116,6 +2135,54 @@ const keptAmong = (
 };
 
 /**
+ * The parts of a step without the rewards that a step given built after it withdraws: the ledger
+ * lets an account be withdrawn from whole alone, so that step could never land once this one took
+ * them. A withdrawal with `when: "needed"` is left out, any other of such an account refused
+ */
+const withoutTakenRewards = (
+  name: string,
+  parts: readonly TxPart[],
+  later: readonly { readonly name: string; readonly built: BuiltTxData }[],
+  network: NetworkConfig,
+): TxPart[] =>
+  parts.filter((each) => {
+    const part = withRewardAddress(each, network);
+    if (part.kind !== "withdrawal" || part.amount === "0") return true;
+    const address = part.rewardAddress!;
+    const taker = later.find(
+      ({ built }) => BigInt(withdrawalsOf(built)[address] ?? 0) > 0n,
+    );
+    if (taker === undefined) return true;
+    if (part.when === "needed") return false;
+    throw invalidSteps(
+      `step ${JSON.stringify(name)} withdraws the rewards of ${address}, which step ${JSON.stringify(taker.name)}, given built, withdraws after it: rewards are withdrawn whole, so step ${JSON.stringify(taker.name)} could never land. Give it before step ${JSON.stringify(name)}, or leave this withdrawal out`,
+    );
+  });
+
+/**
+ * The first of these transactions that withdraws from an account this one withdraws from: it leaves
+ * the account with nothing, as rewards are withdrawn whole. After one that may be in a block another
+ * amount is another balance: what the account has received since
+ */
+const emptiedBefore = (
+  built: BuiltTxData,
+  before: readonly { readonly built: BuiltTxData; readonly landed: boolean }[],
+): { address: string; by: BuiltTxData } | undefined => {
+  const own = Object.entries(withdrawalsOf(built)).filter(
+    ([, amount]) => BigInt(amount) > 0n,
+  );
+  for (const { built: by, landed } of before) {
+    const withdrawn = withdrawalsOf(by);
+    const found = own.find(([address, amount]) => {
+      const taken = BigInt(withdrawn[address] ?? 0);
+      return landed ? taken === BigInt(amount) : taken > 0n;
+    });
+    if (found !== undefined) return { address: found[0], by };
+  }
+  return undefined;
+};
+
+/**
  * Reads every step given built, in order, before any step is built: each through
  * `builder.fromCbor`, the public reader, from the bytes given or the object's `partialTx`, with
  * the UTxOs the plan knows: the outputs of the steps before and of the steps given built before
@@ -2130,7 +2197,7 @@ const keptAmong = (
  *   TxBuildError INVALID_OPTION (`steps`) for a transaction a record does not hold, an object
  *   that lists another number of outputs, a transaction the plan has under another name, and
  *   one that spends an output a step before, a step given built before it or a transaction of
- *   `after` spends; ABORTED
+ *   `after` spends, or withdraws from an account one of them leaves empty; ABORTED
  */
 const readPrebuilt = async (
   builder: TxBuilder,
@@ -2250,6 +2317,28 @@ const readPrebuilt = async (
         throw invalidSteps(
           `step ${JSON.stringify(name)} spends ${afterSpender.outRef}, which the transaction ${afterSpender.name} of after spends: two transactions never spend one output`,
         );
+      // Nor is an account withdrawn from that one of them has emptied; one a final step has may
+      // have received rewards since
+      const earlier = [
+        ...context.before
+          .filter((each) => !each.final)
+          .map((each) => ({
+            name: each.name,
+            built: each.built,
+            landed: each.included === true,
+          })),
+        ...done.map((each) => ({ ...each, landed: false })),
+      ];
+      const emptied = emptiedBefore(built, [
+        ...earlier,
+        ...context.after.map((each) => ({ built: each, landed: true })),
+      ]);
+      if (emptied !== undefined) {
+        const step = earlier.find((each) => each.built === emptied.by);
+        throw invalidSteps(
+          `step ${JSON.stringify(name)} withdraws the rewards of ${emptied.address}, which ${step === undefined ? `the transaction ${emptied.by.txHash} of after` : `step ${JSON.stringify(step.name)}`} withdraws before it: rewards are withdrawn whole, so step ${JSON.stringify(name)} could never land`,
+        );
+      }
       read.set(name, {
         built,
         witnesses: record.witnesses,
@@ -2322,11 +2411,12 @@ const withParkedOpen = (
 /**
  * A transaction of `after` of a build: a step as it is, and a final step with its inputs alone,
  * so that what it spent is never selected, named or put up, and what it left is taken from the
- * payer's read, since it may be spent by now
+ * payer's read, since it may be spent by now; and the rewards of the accounts it withdrew from,
+ * from the provider's
  */
 export const asAfter = <T extends BuiltTxData>(built: T, final: boolean): T => {
   if (!final) return ownAfterEntry(built);
-  const alone = { ...built, outputs: [], change: [] };
+  const alone = { ...built, outputs: [], change: [], withdrawals: {} };
   INPUTS_ALONE.add(alone);
   return ownAfterEntry(alone);
 };
@@ -2343,6 +2433,8 @@ type LoopOptions = Pick<
   MakePlanOptions,
   | "canSelect"
   | "coinSelection"
+  | "collateralSelection"
+  | "changeSelection"
   | "registeredPools"
   | "extraKeyWitnesses"
   | "topUpCollateral"
@@ -2399,8 +2491,9 @@ const warn = (
  * takes its place among the steps in the order given. A step the loop builds gets in `after`
  * each such step before it whole, and each one after it with its inputs alone, so that nothing
  * such a step spends is selected or spent by another; nor is what such a step that is not final
- * reads or puts up as collateral, a part that spends it being INVALID_OPTION (`steps`). Such a
- * step is of a payer only by its outputs marked change at that payer's change address
+ * reads or puts up as collateral, a part that spends it being INVALID_OPTION (`steps`), as is
+ * one that withdraws the rewards such a step after it withdraws. Such a step is of a payer only
+ * by its outputs marked change at that payer's change address
  * @throws as `makePlan` throws of building its steps, each error with the step's name at the
  *   start of its message; TxBuildError TX_TOO_LARGE (`cause: "selection"`) for a step that
  *   needs more consolidation steps than the plan allows, whose consolidation step cannot be
@@ -2522,11 +2615,16 @@ const buildSteps = async (
     const { changeAddress } = payer.snapshot;
     const canSelect = own.canSelect ?? options.canSelect;
     try {
-      const filled = fillLinks(
-        step.parts,
+      const filled = withoutTakenRewards(
         name,
-        all,
-        given.slice(index + 1).map((each) => each.name),
+        fillLinks(
+          step.parts,
+          name,
+          all,
+          given.slice(index + 1).map((each) => each.name),
+        ),
+        later,
+        builder.network,
       );
       // What a step given built that is not final reads or puts up, before this step or after
       // it, this step neither spends nor selects
@@ -2540,9 +2638,9 @@ const buildSteps = async (
       const selectable =
         held.size === 0
           ? canSelect
-          : (utxo: Utxo) =>
+          : (utxo: Utxo, use: SelectionUse) =>
               !held.has(refKey(utxo)) &&
-              (canSelect === undefined || canSelect(utxo));
+              (canSelect === undefined || canSelect(utxo, use));
       let built: BuiltTxData | undefined;
       /** The step's last TX_TOO_LARGE, which its consolidation steps serve */
       let served: TxBuildError<"TX_TOO_LARGE"> | undefined;
@@ -2682,9 +2780,9 @@ const buildSteps = async (
         const choose =
           parked.size === 0 || canSelect === undefined
             ? selectable
-            : (utxo: Utxo) =>
+            : (utxo: Utxo, use: SelectionUse) =>
                 !held.has(refKey(utxo)) &&
-                (parked.has(refKey(utxo)) || canSelect(utxo));
+                (parked.has(refKey(utxo)) || canSelect(utxo, use));
         try {
           built = await internals(builder).buildList(
             {
@@ -2697,7 +2795,13 @@ const buildSteps = async (
             parts,
             {
               ...(choose !== undefined && { canSelect: choose }),
-              ...pick(options, own, "coinSelection"),
+              ...selectionFor(builder, {
+                ...pick(options, own, "coinSelection"),
+                ...pick(options, own, "collateralSelection"),
+                // The plan's own is not for a step that sends everything to one address
+                ...pick(sweep ? {} : options, own, "changeSelection"),
+                ...pick({}, own, "sendAllTo"),
+              }),
               ...pick(options, own, "registeredPools"),
               ...pick(options, own, "extraKeyWitnesses"),
               ...pick(options, own, "topUpCollateral"),
@@ -2710,7 +2814,11 @@ const buildSteps = async (
               ...(signal !== undefined && { signal }),
               ...(trace !== undefined && { trace }),
               after,
-            },
+              [PAYER_INPUTS]: new Set([
+                ...(step.guards ?? []),
+                ...(change === undefined ? [] : [utxoKey(change)]),
+              ]),
+            } as BuildOptions,
           );
         } catch (error) {
           if (
@@ -2734,11 +2842,11 @@ const buildSteps = async (
           // never lands before that step, however the step itself stands on it
           const before =
             previous !== undefined && previous.serves !== name
-              ? changeBefore(
-                  parts,
+              ? freeChange(
                   previous,
                   changeAddress,
                   [...all, ...later],
+                  parts,
                   canSelect,
                 )
               : undefined;
@@ -2747,6 +2855,7 @@ const buildSteps = async (
           const standOn =
             change ??
             (before !== undefined &&
+            !("none" in before) &&
             (previous?.included !== true ||
               payer.snapshot.utxos.some(
                 (utxo) => utxoKey(utxo) === utxoKey(before),
@@ -2858,7 +2967,7 @@ const consolidate = async (
     readonly after: readonly BuiltTxData[];
     /** The steps of the plan not on chain, whose reads and collateral it leaves alone */
     readonly readers: readonly BuiltTxData[];
-    readonly canSelect: ((utxo: Utxo) => boolean) | undefined;
+    readonly canSelect: CanSelect | undefined;
     readonly options: LoopOptions;
     /** The most consolidation steps the plan allows */
     readonly limit: number;

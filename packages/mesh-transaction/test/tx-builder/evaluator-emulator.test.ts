@@ -13,7 +13,10 @@ import { MeshWallet } from "@meshsdk/wallet";
 
 import {
   Assets,
+  BuildEvent,
   BuiltTxData,
+  mint,
+  output,
   OutputDatum,
   OutputScript,
   spend,
@@ -26,6 +29,7 @@ import {
   alwaysFailCbor,
   alwaysSucceedCbor,
   alwaysSucceedHash,
+  baseAddress,
 } from "../test-util";
 import { asMesh } from "./utxo-util";
 
@@ -33,6 +37,11 @@ import { asMesh } from "./utxo-util";
 const network = "preview";
 const plutusScript = { code: alwaysSucceedCbor, version: "V3" as const };
 const failingScript = { code: alwaysFailCbor, version: "V3" as const };
+/** Succeeds in a transaction whose fee is 500 000 lovelace at most */
+const feeBoundScript = {
+  code: "582a01010025333573466e24dd69aba1357446ae88d5d11aab9e37546ae84d55cf1baa0014830210f4526161",
+  version: "V3" as const,
+};
 const lovelace = (quantity: bigint): Assets => ({ lovelace: quantity });
 const unitInline: OutputDatum = {
   type: "inline",
@@ -54,6 +63,7 @@ const collateralHash = "1".repeat(64);
 const lockedHash = "2".repeat(64);
 const refScriptHash = "3".repeat(64);
 const failingHash = "4".repeat(64);
+const smallHash = "5".repeat(64);
 
 const expectBuildError = async (build: Promise<unknown>, code: string) => {
   try {
@@ -139,22 +149,84 @@ describe("TxBuilder's evaluators on the emulator", () => {
           value: lovelace(20_000_000n),
           datum: unitInline,
         },
+        {
+          txHash: smallHash,
+          outputIndex: 0,
+          address,
+          value: lovelace(1_500_000n),
+        },
       ].map(asMesh),
     );
     // The wallet's UTxOs to pay from, without the reference script output
     walletUtxos = (await provider.fetchAddressUTxOs(address)).filter(
-      (utxo) => !utxo.output.scriptRef,
+      (utxo) => !utxo.output.scriptRef && utxo.input.txHash !== smallHash,
     );
   });
 
-  it.each<[string, (provider: ScalusEmulator) => IEvaluator, boolean]>([
+  const evaluators: [
+    string,
+    (provider: ScalusEmulator) => IEvaluator,
+    boolean,
+  ][] = [
     [
       "OfflineEvaluatorScalus",
       (p) => new OfflineEvaluatorScalus(p, "preview"),
       true,
     ],
     ["ScalusEmulator", (p) => p, false],
-  ])(
+  ];
+
+  it.each(evaluators)(
+    "builds for a payer that cannot cover the fee estimated before evaluation with %s",
+    async (_, make) => {
+      const [small] = (await provider.fetchAddressUTxOs(address)).filter(
+        (utxo) => utxo.input.txHash === smallHash,
+      );
+      const built = await new TxBuilder({
+        network,
+        provider,
+        evaluator: make(provider),
+      }).build(
+        [
+          unlock(),
+          output({ address: baseAddress(2), value: lovelace(20_000_000n) }),
+        ],
+        { payer: { changeAddress: address, utxos: [small!] } },
+      );
+      expect(built.fee).toBeLessThan(400_000n);
+      expect(await submit(built)).toBe(built.txHash);
+    },
+  );
+
+  it.each(evaluators)(
+    "builds with a script that refuses the fee estimated before evaluation with %s",
+    async (_, make) => {
+      const events: BuildEvent[] = [];
+      const built = await new TxBuilder({
+        network,
+        provider,
+        evaluator: make(provider),
+      }).build(
+        mint.plutus({
+          script: feeBoundScript,
+          assets: { aa: 1n },
+          redeemer: { data: mConStr0([]) },
+        }),
+        {
+          payer: { changeAddress: address, utxos: walletUtxos },
+          trace: (event) => events.push(event),
+        },
+      );
+      const fees = events.flatMap((each) =>
+        each.type === "round" ? [each.fee] : [],
+      );
+      expect(fees.some((fee) => fee > 500_000n)).toBe(true);
+      expect(built.fee).toBeLessThan(500_000n);
+      expect(await submit(built)).toBe(built.txHash);
+    },
+  );
+
+  it.each(evaluators)(
     "builds a script spend the ledger accepts with %s",
     async (_, make, local) => {
       const evaluator = make(provider);

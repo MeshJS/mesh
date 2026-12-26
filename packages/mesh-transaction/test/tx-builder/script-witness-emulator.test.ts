@@ -479,7 +479,7 @@ describe.each(["scalus", "cquisitor"] as const)(
           pay(5_000_000n),
         ],
         {
-          coinSelection: (_, candidates) =>
+          coinSelection: ({ candidates }) =>
             candidates.filter((u) => keyOf(u) === keyOf(plain)),
         },
       );

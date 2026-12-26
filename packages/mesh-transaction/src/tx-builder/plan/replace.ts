@@ -613,6 +613,8 @@ export type GuardStep =
       readonly name: string;
       /** The key the reads of `rootGuards` hold this step's payer's UTxOs under */
       readonly payer: string;
+      /** It gives its change away, and may spend no UTxO of its payer but those its parts name */
+      readonly givesAway?: boolean;
       readonly parts: readonly (TxPart | LinkedPart)[];
     }
   | { readonly name: string; readonly built: RuleBody };
@@ -670,8 +672,9 @@ export type RootGuard = {
  * inputs, in the order of its body, that a read holds, that a payment key locks, and that no
  * part of another given step names, nor its own step other than by spending it (nor a step
  * given built). It goes into the first given step built from parts whose payer's read holds it;
- * a root with no such input gets none. The choice depends on the order of the roots' inputs and
- * of the steps alone, never on the order of the reads or of the UTxOs in them.
+ * a root with no such input gets none. A step that gives its change away takes the guard of a dead
+ * root only when its parts spend it. The choice depends on the roots, the order of their inputs
+ * and of the steps alone, never on the order of the reads or of the UTxOs in them.
  *
  * @param open The open transactions, in the order above
  * @param reads Each payer's UTxOs as the call read them, under the key its steps name
@@ -750,7 +753,9 @@ export const rootGuards = (
       const free =
         [...names].every((each) => each === step.name) &&
         (!names.has(step.name) || ownSpend);
-      if (!free) continue;
+      // What cannot land asks nothing of the application, which alone may give a UTxO away
+      const mayTake = ownSpend || !(step.givesAway && root.dead);
+      if (!free || !mayTake) continue;
       guard = { utxo, step: step.name };
       if (
         !ownSpend &&

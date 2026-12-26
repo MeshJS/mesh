@@ -241,6 +241,8 @@ const REPLAN_MEMBERS: readonly string[] = [
   "payer",
   "canSelect",
   "coinSelection",
+  "collateralSelection",
+  "changeSelection",
   "sendAllTo",
   "fee",
   "registeredPools",
@@ -804,12 +806,13 @@ export class TxPlan {
 
   /**
    * The steps that were never found in a block, as `builder.plan` takes them: the parts a step
-   * was given, links kept, with its own options. A step that is in a block, or was found in one
-   * and rolled back, is not among them, nor is a consolidation step, nor a step a plan made by
-   * `replan` holds of the plan before it. A step that had a payer of
-   * its own comes back with that payer's change address as its payer, so that it is built on
-   * that payer's UTxOs and never on another's; the application may give the payer itself in its
-   * place.
+   * was given, links kept, with its own options that are data. Its functions (`canSelect`,
+   * `coinSelection`, `collateralSelection`, `changeSelection`) are not recorded: the application
+   * gives them again. A step that is in a block, or was found in one and rolled back, is not among
+   * them, nor is a consolidation step, nor a step a plan made by `replan` holds of the plan before
+   * it. A step that had a payer of its own comes back with that payer's change address as its
+   * payer, so that it is built on that payer's UTxOs and never on another's; the application may
+   * give the payer itself in its place.
    *
    * A step given as a transaction built before comes back as that transaction, a `BuiltTx` on
    * this plan's builder with the witnesses the plan holds, its labels and its change marks, and
@@ -976,7 +979,8 @@ export class TxPlan {
    * - A step is paid by its own payer (`{ parts, payer }`), else by the plan's payer, as it was
    *   given to `builder.plan` or `builder.resume`. The data options the plan records apply,
    *   unless the step has its own; of `knownUtxos` the copy the plan recorded, an entry read
-   *   when a step names it; `canSelect` and `coinSelection` are given in the step.
+   *   when a step names it; `canSelect` is given in the step; `coinSelection`,
+   *   `collateralSelection` and `changeSelection` in the step, or to the builder.
    * - A step may be a transaction built before, a `BuiltTx` or its CBOR hex, as in
    *   `builder.plan`: the UTxOs it names come from the plan's steps, its recorded `knownUtxos`
    *   or the provider. The same transaction under its name again is the same step.
@@ -1339,7 +1343,10 @@ export class TxPlan {
    * its look shows open, as `rest` gives a step, and refuses a plan with a failed step; with
    * `steps`, those: one list of parts or named steps, as `builder.plan` takes them. The other
    * options are those of `builder.plan`; where the call gives none, the payer this object holds and
-   * the deadlines and data options this plan records apply. `id` is the new plan's id. A plan made
+   * the deadlines and data options this plan records apply. No function is recorded: what
+   * `canSelect`, `coinSelection`, `collateralSelection` and `changeSelection` do for a step they do
+   * again only when they are given again, an output `changeSelection` creates for another party
+   * among it. `id` is the new plan's id. A plan made
    * with `steps` that pay what this plan was not to pay is followed by its own id: when this plan
    * becomes final after all, that payment was not made, unless a step of it passed by time
    * (`NO_SHARED_INPUT`). Names are payments, one for one: a step given that pays what a step of
@@ -4168,7 +4175,7 @@ const planExists = (id: string, done: string) =>
  *   cannot follow the plan; on a builder with a store MISSING_ID, PLAN_EXISTS for an id recorded
  *   with other steps or options, STORE_FAILED, VERSION_CONFLICT
  * @throws TxBuildError NOT_SERIALIZABLE on a builder with a store, for a part that holds a
- *   redeemer function; NETWORK_MISMATCH for a recorded id of another network
+ *   redeemer or datum function; NETWORK_MISMATCH for a recorded id of another network
  */
 export const createPlan = async (
   builder: TxBuilder,
@@ -4391,7 +4398,7 @@ export const planFor = async (
         "a builder with a store keeps every plan under its id: give the plan an id, a non-empty string, such as the key of the order",
         {},
       );
-    // A record holds data only: a redeemer function is refused before anything is read or built
+    // A record holds data only: a part's function is refused before anything is read or built
     for (const parts of givenParts(builder, steps, given)) encodeParts(parts);
     const stored = await loadRecord(store, id);
     if (stored !== undefined) {

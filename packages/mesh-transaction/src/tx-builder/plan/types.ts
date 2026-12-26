@@ -56,6 +56,8 @@ export type StepOptions = Pick<
   | "payer"
   | "canSelect"
   | "coinSelection"
+  | "collateralSelection"
+  | "changeSelection"
   | "sendAllTo"
   | "fee"
   | "registeredPools"
@@ -102,8 +104,8 @@ export type PlanSteps = Readonly<Record<string, PlanStep>>;
  * the data options (`knownUtxos`, `registeredPools`, `extraKeyWitnesses`, `topUpCollateral`,
  * `collateralReturn`, `consolidate`, and the payer's change address) are written into the plan,
  * of `knownUtxos` a copy made once, each entry read only when a step names it, also a step added
- * later; `payer`, `after`, `canSelect`, `coinSelection`, `signal` and `trace` are kept by the
- * object only, or not at all.
+ * later; `payer`, `after`, `canSelect`, `coinSelection`, `collateralSelection`,
+ * `changeSelection`, `signal` and `trace` are kept by the object only, or not at all.
  */
 export type PlanOptions = Omit<BuildOptions, "after"> &
   PlanDeadlines & {
@@ -418,7 +420,8 @@ export type TxPlanJSON = {
   readonly steps: readonly TxStepJSON[];
   /**
    * The library's: the data options of the plan and the plan's payer's change address; nothing
-   * about `canSelect`, `coinSelection`, signers or the submitter
+   * about `canSelect`, `coinSelection`, `collateralSelection`, `changeSelection`, signers or the
+   * submitter
    */
   readonly options: Record<string, unknown>;
 };
