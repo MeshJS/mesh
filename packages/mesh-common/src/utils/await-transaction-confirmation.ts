@@ -11,9 +11,10 @@ const MAX_TIMER_MS = 2_147_483_647;
 /**
  * Waits with any provider: `awaitTransactionConfirmation` when it has one, always given
  * `timeoutMs` (a resolved `false`, or a rejection once the deadline has passed, read as a
- * timeout), else polling `fetchTxInfo`, retrying only "not found": a `ProviderError` of another
- * kind is thrown at once. While polling, a thrown value that is not a `ProviderError` is
- * repeated like "not found", and the timeout carries the last thrown value as its `cause`.
+ * timeout), else polling `fetchTxInfo`. While polling, "not found" is repeated, and so are a
+ * `retryable` `ProviderError`, such as a rate limit or a server that is down, and a thrown value
+ * that is not a `ProviderError`. Any other `ProviderError` is thrown at once: another try does
+ * not help. The timeout carries the last thrown value as its `cause`.
  *
  * The wait resolves at the first block that holds the transaction and reads nothing from the
  * answer: it sees neither depth nor rollbacks, nor whether the transaction's scripts passed (a
@@ -126,7 +127,11 @@ export function awaitTransactionConfirmation(
         (error) => {
           if (settled) return;
           thrown = { value: error };
-          if (ProviderError.is(error) && error.kind !== "notFound") {
+          if (
+            ProviderError.is(error) &&
+            error.kind !== "notFound" &&
+            !error.retryable
+          ) {
             settle(() => reject(error));
             return;
           }
