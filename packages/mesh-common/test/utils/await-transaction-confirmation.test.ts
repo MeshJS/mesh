@@ -260,23 +260,69 @@ describe("awaitTransactionConfirmation", () => {
       expect(wait.settled && !wait.rejected).toBe(true);
     });
 
-    it("throws a ProviderError of another kind at once", async () => {
-      const unauthorized = new ProviderError("bad key", {
-        kind: "unauthorized",
-        status: 403,
-      });
+    it.each([
+      ["a wrong API key", { kind: "unauthorized", status: 403 }],
+      ["a malformed request", { kind: "invalidRequest", status: 400 }],
+      ["a method the provider does not have", { kind: "unsupported" }],
+      [
+        "a used-up quota",
+        { kind: "rateLimited", status: 402, retryable: false },
+      ],
+    ] as const)("throws %s at once", async (_, options) => {
+      const failure = new ProviderError("no", options);
       const provider = poller(async () => {
-        throw unauthorized;
+        throw failure;
       });
       const wait = track(awaitTransactionConfirmation(provider, TX));
       await flush();
-      expect(wait.error).toBe(unauthorized);
+      expect(wait.error).toBe(failure);
       await jest.advanceTimersByTimeAsync(200_000);
       expect(provider.fetchTxInfo).toHaveBeenCalledTimes(1);
       expect(jest.getTimerCount()).toBe(0);
     });
 
-    it("reads not found from another copy of the package", async () => {
+    it("repeats a request that is worth another try", async () => {
+      const failing =
+        (options: ConstructorParameters<typeof ProviderError>[1]) =>
+        async () => {
+          throw new ProviderError("later", options);
+        };
+      const provider = poller(
+        failing({ kind: "rateLimited", status: 429 }),
+        failing({ kind: "unavailable", status: 503 }),
+        failing({ kind: "unavailable" }),
+        failing({ kind: "invalidRequest", status: 409, retryable: true }),
+        async () => txInfo(),
+      );
+      const wait = track(awaitTransactionConfirmation(provider, TX));
+      await jest.advanceTimersByTimeAsync(4 * 5000 - 1);
+      expect(provider.fetchTxInfo).toHaveBeenCalledTimes(4);
+      expect(wait.settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(provider.fetchTxInfo).toHaveBeenCalledTimes(5);
+      expect(wait.settled && !wait.rejected).toBe(true);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("times out with the last failure of a provider that stays down", async () => {
+      const failures: ProviderError[] = [];
+      const provider = poller(async () => {
+        failures.push(new ProviderError("down", { kind: "unavailable" }));
+        throw failures.at(-1);
+      });
+      const wait = track(
+        awaitTransactionConfirmation(provider, TX, { timeoutMs: 12_000 }),
+      );
+      await jest.advanceTimersByTimeAsync(11_999);
+      expect(wait.settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(TxConfirmTimeoutError.is(wait.error)).toBe(true);
+      expect(failures).toHaveLength(3);
+      expect((wait.error as TxConfirmTimeoutError).cause).toBe(failures[2]);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("reads the errors of another copy of the package", async () => {
       let Other: typeof ProviderError | undefined;
       jest.isolateModules(() => {
         Other = require("@meshsdk/common").ProviderError;
@@ -284,15 +330,19 @@ describe("awaitTransactionConfirmation", () => {
       expect(Other).not.toBe(ProviderError);
       const otherNotFound = new Other!("missing", { kind: "notFound" });
       expect(otherNotFound instanceof ProviderError).toBe(false);
+      const otherLimit = new Other!("too many", { kind: "rateLimited" });
       const provider = poller(
         async () => {
           throw otherNotFound;
         },
+        async () => {
+          throw otherLimit;
+        },
         async () => txInfo(),
       );
       const wait = track(awaitTransactionConfirmation(provider, TX));
-      await jest.advanceTimersByTimeAsync(5000);
-      expect(provider.fetchTxInfo).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(provider.fetchTxInfo).toHaveBeenCalledTimes(3);
       expect(wait.settled && !wait.rejected).toBe(true);
 
       const otherUnauthorized = new Other!("bad key", { kind: "unauthorized" });

@@ -1983,7 +1983,8 @@ const complete = needed.every((keyHash) => signedBy.includes(keyHash));
 For a hash without its transaction, `awaitTransactionConfirmation(provider, txHash)` of
 `@meshsdk/common` waits for the first block and reads nothing of the answer: it sees neither depth
 nor rollbacks, nor whether the scripts passed (read `validContract` from the provider's
-`fetchTxInfo`), and its timeout (`TxConfirmTimeoutError`) does not mean "not paid".
+`fetchTxInfo`), and its timeout (`TxConfirmTimeoutError`) does not mean "not paid". A rate limit or
+a server that is down does not end the wait; a wrong API key does.
 
 ### Assembling without balancing
 
