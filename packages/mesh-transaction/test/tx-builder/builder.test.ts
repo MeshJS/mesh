@@ -782,22 +782,21 @@ describe("TxBuilder: what INSUFFICIENT_FUNDS reports", () => {
       params,
       evaluator: fakeEvaluator(units).evaluator,
     });
-    const funds = [utxo(lovelace(ada(3)))];
-    const passing = await builder.build(parts(units), {
-      payer: { changeAddress: wallet, utxos: funds },
-    });
-
-    const error = await expectBuildError(
-      builder.build(parts(), {
-        payer: { changeAddress: wallet, utxos: funds },
-      }),
-      "INSUFFICIENT_FUNDS",
+    const payer = { changeAddress: wallet, utxos: [utxo(lovelace(ada(1)))] };
+    const shortWith = async (exUnits?: typeof units) =>
+      (await expectBuildError(
+        builder.build(parts(exUnits), { payer }),
+        "INSUFFICIENT_FUNDS",
+      )) as TxBuildError<"INSUFFICIENT_FUNDS">;
+    const exact = await shortWith(units);
+    const error = await shortWith();
+    expect(error.details.feeEstimate).toBeGreaterThan(
+      exact.details.feeEstimate!,
     );
-    const short = (error as TxBuildError<"INSUFFICIENT_FUNDS">).details;
-    expect(short.feeEstimate).toBeGreaterThan(passing.fee);
-    expect(error.message).toContain(
-      "the fee is an upper bound, taken before the scripts were evaluated",
-    );
+    const note =
+      "the fee is an upper bound, taken before the scripts were evaluated";
+    expect(error.message).toContain(note);
+    expect(exact.message).not.toContain(note);
   });
 
   it("asks for one lovelace when only the input a transaction must spend is missing", async () => {
@@ -1320,6 +1319,34 @@ describe("TxBuilder: scripts", () => {
     expect(built.redeemers[0]!.exUnits).toEqual({ mem: 6000n, steps: 8000n });
   });
 
+  it("refuses units too low, of memory or of steps, whichever redeemer states them", async () => {
+    const needed = { mem: 5000, steps: 7000 };
+    const { evaluator } = fakeEvaluator(needed);
+    for (const given of [
+      { mem: 4999, steps: 7000 },
+      { mem: 5000, steps: 6999 },
+    ])
+      for (const units of [
+        [given, needed],
+        [needed, given],
+      ]) {
+        const error = await expectBuildError(
+          new TxBuilder({ network, costModels, params, evaluator }).build(
+            units.map((each, i) => scriptSpend(i + 1, each)),
+            {
+              payer: {
+                changeAddress: wallet,
+                utxos: [utxo(lovelace(ada(10)))],
+              },
+            },
+          ),
+          "EXUNITS_TOO_LOW",
+        );
+        expect(error.label).toBe(`spend ${units.indexOf(given) + 1}`);
+        expect(error.details).toEqual({ needed, given });
+      }
+  });
+
   it("needs an evaluator for redeemers without units", async () => {
     await expectBuildError(
       new TxBuilder({ network, costModels, evaluator: null, params }).build(
@@ -1381,6 +1408,115 @@ describe("TxBuilder: scripts", () => {
     ]);
     expect(error.details).not.toHaveProperty("redeemers");
     expect(error.details).not.toHaveProperty("cause");
+  });
+
+  /** Fails a script whose transaction pays a fee above `bound`, as one that bounds it does */
+  const feeBound = (bound: bigint, budget?: { mem: number; steps: number }) => {
+    const passing = fakeEvaluator(budget);
+    const calls: { tx: string; fee: bigint }[] = [];
+    const evaluator: IEvaluator = {
+      evaluateTx: async (tx, ...rest) => {
+        const fee = Transaction.fromCbor(TxCBOR(tx)).body().fee();
+        calls.push({ tx, fee });
+        if (fee > bound)
+          throw new ScriptEvaluationError("fee", [failure("SPEND", 0)]);
+        return passing.evaluator.evaluateTx(tx, ...rest);
+      },
+    };
+    const funds = { ...utxo(lovelace(ada(10))), txHash: "e".repeat(64) };
+    const build = (options: { fee?: bigint } = {}, units?: typeof budget) =>
+      new TxBuilder({ network, costModels, params, evaluator }).build(
+        [scriptSpend(1, units)],
+        { payer: { changeAddress: wallet, utxos: [funds] }, ...options },
+      );
+    return { build, calls };
+  };
+
+  it("runs scripts that fail at the estimated fee once more, at one without their units", async () => {
+    const units = { mem: 1000, steps: 2000 };
+    const { build, calls } = feeBound(ada(1), units);
+    const built = await build();
+    expect(calls.map(({ fee }) => fee > ada(1))).toEqual([true, false, false]);
+    expect(calls[2]!.fee).toBe(built.fee);
+    expect(built.tx).toBe((await feeBound(ada(1), units).build({}, units)).tx);
+    expectBalanced(built);
+  });
+
+  it("throws the first failure when they fail there too, and the last at the fee their units make", async () => {
+    const always = feeBound(0n);
+    const error = evaluationError(
+      await expectBuildError(always.build(), "EVALUATION_FAILED"),
+    );
+    expect(always.calls).toHaveLength(2);
+    expect(error.details.tx).toBe(always.calls[0]!.tx);
+
+    const heavy = feeBound(500_000n, { mem: 7_000_000, steps: 5_000_000_000 });
+    const atReal = evaluationError(
+      await expectBuildError(heavy.build(), "EVALUATION_FAILED"),
+    );
+    expect(heavy.calls).toHaveLength(3);
+    expect(atReal.details.tx).toBe(heavy.calls[2]!.tx);
+  });
+
+  it("judges stated units by the transaction there is once the others are evaluated, not by an estimate", async () => {
+    // Each script takes 1000 memory for each input, and the fee estimated selects one more
+    const calls: number[] = [];
+    const evaluator: IEvaluator = {
+      evaluateTx: async (tx) => {
+        const inputs = Transaction.fromCbor(TxCBOR(tx)).body().inputs();
+        const mem = 1000 * inputs.size();
+        calls.push(mem);
+        return fakeEvaluator({ mem, steps: 1000 }).evaluator.evaluateTx(tx);
+      },
+    };
+    const build = (stated: number, pays: bigint) =>
+      new TxBuilder({ network, costModels, params, evaluator }).build(
+        [
+          scriptSpend(1, { mem: stated, steps: 1000 }),
+          mint.plutus({
+            script: plutusScript,
+            assets: { aa: 1n },
+            redeemer: { data: mConStr0([]) },
+          }),
+          output({ address: recipient, value: { lovelace: pays } }),
+        ],
+        {
+          payer: {
+            changeAddress: wallet,
+            utxos: [utxo(lovelace(ada(10))), utxo(lovelace(ada(8)))],
+          },
+        },
+      );
+    const built = await build(2000, 18_200_000n);
+    expect(built.inputs).toHaveLength(2);
+    expect(calls).toEqual([3000, 2000, 2000]);
+    expectBalanced(built);
+    // Too low for the transaction itself
+    for (const [stated, pays, needed] of [
+      [1999, 18_200_000n, 2000],
+      [2000, 22_000_000n, 3000],
+    ] as const) {
+      const error = await expectBuildError(
+        build(stated, pays),
+        "EXUNITS_TOO_LOW",
+      );
+      expect((error as TxBuildError<"EXUNITS_TOO_LOW">).details).toMatchObject({
+        needed: { mem: needed },
+        given: { mem: stated },
+      });
+    }
+  });
+
+  it("runs failing scripts once when their units or the fee are stated", async () => {
+    const units = { mem: 1000, steps: 2000 };
+    for (const [options, stated] of [
+      [{}, units],
+      [{ fee: ada(1) }, undefined],
+    ] as const) {
+      const { build, calls } = feeBound(0n, units);
+      await expectBuildError(build(options, stated), "EVALUATION_FAILED");
+      expect(calls).toHaveLength(1);
+    }
   });
 
   it("joins each script failure to its part, by tag and index", async () => {
@@ -2284,6 +2420,174 @@ describe("TxBuilder: a given fee with scripts", () => {
       "FEE_TOO_LOW",
     );
     expect(calls).toEqual([]);
+  });
+});
+
+describe("TxBuilder: a payer the fee estimated before evaluation leaves short", () => {
+  type Units = { mem: number; steps: number };
+  /** Pays 3 ADA and runs a policy, at these units when they are stated */
+  const parts = (exUnits?: Units) => [
+    output({ address: recipient, value: { lovelace: ada(3) } }),
+    mint.plutus({
+      script: plutusScript,
+      assets: { aa: 1n },
+      redeemer: { data: mConStr0([]), ...(exUnits && { exUnits }) },
+    }),
+  ];
+  const small = { mem: 1000, steps: 2000 };
+  const large = { mem: 7_000_000, steps: 5_000_000_000 };
+  const run = async (
+    held: bigint,
+    units: Units,
+    { stated = false, ...options }: { stated?: boolean } & BuildOptions = {},
+  ) => {
+    const { evaluator, calls } = fakeEvaluator(units);
+    const events: BuildEvent[] = [];
+    const build = new TxBuilder({
+      network,
+      costModels,
+      params,
+      evaluator,
+    }).build(parts(stated ? units : undefined), {
+      trace: (event) => events.push(event),
+      ...options,
+      payer: {
+        changeAddress: wallet,
+        utxos: [{ ...utxo(lovelace(held)), txHash: "e".repeat(64) }],
+      },
+    });
+    const error = await build.then(
+      () => undefined,
+      (thrown: unknown) => thrown as TxBuildError<"INSUFFICIENT_FUNDS">,
+    );
+    return { build, error, calls, events };
+  };
+  /** The least lovelace the payer needs when the units are stated */
+  const leastFor = async (units: Units) => {
+    const { error } = await run(ada(3), units, { stated: true });
+    expect(error!.code).toBe("INSUFFICIENT_FUNDS");
+    return ada(3) + error!.details.missing;
+  };
+
+  it.each([
+    ["cheap", small],
+    ["heavy", large],
+  ])(
+    "builds a %s script from as little as it takes with its units stated, the same transaction",
+    async (_, units) => {
+      const least = await leastFor(units);
+      for (const held of [least, least + 1n, least + ada(1), least + ada(9)]) {
+        const { build } = await run(held, units);
+        const stated = await run(held, units, { stated: true });
+        expect((await build).tx).toBe((await stated.build).tx);
+        expectBalanced(await build);
+      }
+      const { error } = await run(least - 1n, units);
+      expect(error!.code).toBe("INSUFFICIENT_FUNDS");
+    },
+  );
+
+  it("is INSUFFICIENT_FUNDS with no evaluation when even free scripts are beyond it, its need an upper bound", async () => {
+    const { error, calls } = await run(ada(3), small);
+    expect(error!.code).toBe("INSUFFICIENT_FUNDS");
+    expect(error!.message).toContain("the fee is an upper bound");
+    expect(calls).toEqual([]);
+    const { missing } = error!.details;
+    expect(ada(3) + missing).toBeGreaterThan(await leastFor(large));
+    await (
+      await run(ada(3) + missing, small)
+    ).build;
+  });
+
+  it("is INSUFFICIENT_FUNDS with the evaluated need when the scripts take more than it has", async () => {
+    const least = await leastFor(large);
+    const { error, calls } = await run(least - 1000n, large);
+    expect(error!.code).toBe("INSUFFICIENT_FUNDS");
+    expect(error!.message).not.toContain("upper bound");
+    expect(error!.details.missing).toBe(1000n);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("is balanced with less only while it is short, and once with a given fee", async () => {
+    const rounds = ({ events }: { events: BuildEvent[] }) =>
+      events.findIndex((event) => event.type === "evaluated");
+    const enough = await run(ada(100), small);
+    const less = await run(await leastFor(small), small);
+    await Promise.all([enough.build, less.build]);
+    expect(rounds(less)).toBeGreaterThan(0);
+    expect(enough.calls).toHaveLength(less.calls.length);
+
+    const { error, events } = await run(ada(3), small, { fee: ada(1) });
+    expect(error!.details.required).toBeGreaterThanOrEqual(ada(4));
+    expect(events.filter((event) => event.type === "round")).toEqual([]);
+  });
+
+  /** Builds the parts for a payer of these UTxOs, evaluated with the small units */
+  const buildFrom = (
+    utxos: Utxo[],
+    { stated = false, pays = ada(3) }: { stated?: boolean; pays?: bigint } = {},
+  ) =>
+    new TxBuilder({
+      network,
+      costModels,
+      params,
+      evaluator: fakeEvaluator(small).evaluator,
+    }).build(
+      [
+        output({ address: recipient, value: { lovelace: pays } }),
+        parts(stated ? small : undefined)[1]!,
+      ],
+      { payer: { changeAddress: wallet, utxos } },
+    );
+
+  it("selects no more than with its units stated when what is selected for the estimate does not fit", async () => {
+    // The first UTxO pays by itself, but not the fee estimated. The others hold little more than
+    // their tokens take, and those tokens are more than a transaction holds, or as many of one
+    // as an output holds
+    const ofTokens = Array.from({ length: 10 }, (_, i) => {
+      const policy = (i + 1).toString(16).padStart(2, "0").repeat(28);
+      const value = Object.fromEntries(
+        Array.from({ length: 140 }, (_, k) => [
+          `${policy}${k.toString(16).padStart(64, "0")}`,
+          1n,
+        ]),
+      );
+      const least = minCoin(output({ address: wallet, value }), params);
+      return utxo({ lovelace: least + 250_000n, ...value });
+    });
+    const ofOne = { [mockTokenUnit(1)]: 2n ** 64n - 1n };
+    for (const [pays, utxos] of [
+      [3_500_000n, [utxo(lovelace(ada(5))), ...ofTokens]],
+      [ada(3), [5, 2].map((n) => utxo({ lovelace: ada(n), ...ofOne }))],
+    ] as const) {
+      const built = await buildFrom([...utxos], { pays });
+      const stated = await buildFrom([...utxos], { pays, stated: true });
+      expect(built.tx).toBe(stated.tx);
+      expect(built.inputs).toHaveLength(1);
+      expectBalanced(built);
+    }
+  });
+
+  it("is TX_TOO_LARGE when it is short at the estimate alone, and does not fit at any fee", async () => {
+    const utxos = Array.from({ length: 500 }, () => utxo(lovelace(ada(1))));
+    const error = await expectBuildError(
+      buildFrom(utxos, { pays: ada(497) }),
+      "TX_TOO_LARGE",
+    );
+    expect(error.details).toMatchObject({ cause: "selection" });
+  });
+
+  it("is swept", async () => {
+    const sweep = async (stated: boolean) => {
+      const { build } = await run(ada(5), small, {
+        stated,
+        sendAllTo: recipient,
+      });
+      return build;
+    };
+    const swept = await sweep(false);
+    expect(swept.tx).toBe((await sweep(true)).tx);
+    expectBalanced(swept);
   });
 });
 

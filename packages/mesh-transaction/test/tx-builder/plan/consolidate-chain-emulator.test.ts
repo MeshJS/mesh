@@ -4,6 +4,7 @@ import { resolvePlutusScriptAddress } from "@meshsdk/core-cst";
 import type { SelectInputs, Utxo } from "../../../src/tx-builder";
 import {
   collateral,
+  mint,
   output,
   referenceInput,
   spend,
@@ -127,6 +128,35 @@ describe.each(VALIDATORS)(
         await plan.run();
         expect(plan.step("b").status).toBe("included");
         expect(paidTo(emulator, recipient)).toEqual([500n * ADA]);
+      },
+      LONG,
+    );
+
+    it(
+      "serves a step that is short of the fee estimated for its script alone, and does not fit",
+      async () => {
+        const { emulator, builder, wallet } = await fragmented(
+          v,
+          coins(110, 2n * ADA),
+          { maxTxSize: 4096, plutus: true },
+        );
+        // All the wallet holds but 2.5 ada: less than the estimate and the least change take
+        const lovelace = 217_500_000n;
+        const plan = await builder.plan(
+          [
+            mint.plutus({
+              script,
+              assets: { aa: 1n },
+              redeemer: { data: mConStr0([]) },
+            }),
+            pay({ lovelace }),
+          ],
+          { payer: wallet },
+        );
+        expect(consolidationsOf(plan).length).toBeGreaterThan(0);
+        await plan.run();
+        expect(plan.status).toBe("final");
+        expect(paidTo(emulator, recipient)).toEqual([lovelace]);
       },
       LONG,
     );

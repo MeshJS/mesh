@@ -1,4 +1,5 @@
 import { mConStr0 } from "@meshsdk/core";
+import { scriptHashToRewardAddress } from "@meshsdk/core-cst";
 
 import {
   collateral,
@@ -6,10 +7,11 @@ import {
   TxBuildError,
   TxPartError,
   TxPlanError,
+  withdrawal,
 } from "../../../src/tx-builder";
 import { makePlan } from "../../../src/tx-builder/plan/make";
 import { recordOf } from "../../../src/tx-builder/plan/plan";
-import { alwaysSucceedCbor } from "../../test-util";
+import { alwaysSucceedCbor, alwaysSucceedHash } from "../../test-util";
 import { caught, VALIDATORS } from "./plan-emulator-util";
 import { ADA, alice, bob, carol, paidTo, payTo, stepSetup } from "./run-util";
 
@@ -94,6 +96,180 @@ describe.each(VALIDATORS)("the steps of one payer (%s)", (v) => {
       { payer: wallet },
     );
     expect(made.steps[1]!.standsOn).toEqual(["a"]);
+  });
+});
+
+describe.each(VALIDATORS)("the rewards of one account (%s)", (v) => {
+  const rewardAddress = scriptHashToRewardAddress(alwaysSucceedHash, 0);
+  const all = (amount: bigint | "all" = "all") =>
+    withdrawal.plutus({ script, amount, redeemer: { data: mConStr0([]) } });
+
+  it("are withdrawn by the first step that takes all of them, and none by a later one", async () => {
+    const { emulator, builder, wallet } = await stepSetup(v);
+    emulator.setAccount({ rewardAddress, rewards: "7000000" });
+    const plan = await builder.plan(
+      {
+        a: [payTo(alice, 5n * ADA), all()],
+        b: [payTo(bob, 3n * ADA), all()],
+        c: payTo(carol, 2n * ADA),
+        d: [payTo(carol, 4n * ADA), all()],
+      },
+      { payer: wallet },
+    );
+    expect(plan.steps.map((step) => step.prototype.body.withdrawals)).toEqual([
+      { [rewardAddress]: "7000000" },
+      { [rewardAddress]: "0" },
+      undefined,
+      { [rewardAddress]: "0" },
+    ]);
+    await plan.run();
+    expect(plan.status).toBe("final");
+    expect(paidTo(emulator, carol)).toEqual([2n * ADA, 4n * ADA]);
+  });
+
+  it("are left to a step given built, before a step that would take them too", async () => {
+    const { emulator, builder, wallet } = await stepSetup(v, {
+      funds: [100n * ADA, 50n * ADA],
+    });
+    emulator.setAccount({ rewardAddress, rewards: "7000000" });
+    const harvest = await builder.build([payTo(bob, 3n * ADA), all()], {
+      payer: wallet,
+    });
+    for (const amount of ["all", 7_000_000n] as const) {
+      const error = await caught(
+        builder.plan(
+          { a: [payTo(alice, 5n * ADA), all(amount)], harvest },
+          { payer: wallet },
+        ),
+      );
+      expect(TxBuildError.is(error, "INVALID_OPTION")).toBe(true);
+      expect(error.details).toMatchObject({ option: "steps" });
+      expect(error.message).toMatch(
+        new RegExp(
+          `step "a" withdraws the rewards of ${rewardAddress}, which step "harvest", given built, withdraws after it`,
+        ),
+      );
+    }
+
+    const plan = await builder.plan(
+      { harvest, a: [payTo(alice, 5n * ADA), all()] },
+      { payer: wallet },
+    );
+    expect(plan.step("a").prototype.body.withdrawals).toEqual({
+      [rewardAddress]: "0",
+    });
+    await plan.run();
+    expect(plan.status).toBe("final");
+  });
+
+  it("are not withdrawn by a step given built after another transaction that does", async () => {
+    const { emulator, builder, wallet } = await stepSetup(v, {
+      funds: [100n * ADA, 50n * ADA, 40n * ADA, 30n * ADA],
+    });
+    emulator.setAccount({ rewardAddress, rewards: "7000000" });
+    const first = await builder.build([payTo(alice, 5n * ADA), all()], {
+      payer: wallet,
+    });
+    const taken = [...first.inputs, ...first.collateral!.inputs].map(
+      (input) => input.txHash,
+    );
+    const second = await builder.build([payTo(bob, 3n * ADA), all()], {
+      payer: wallet,
+      canSelect: (utxo) => !taken.includes(utxo.txHash),
+    });
+    for (const [plan, by] of [
+      [builder.plan({ first, second }), 'step "first"'],
+      [
+        builder.plan({ second }, { after: first }),
+        `the transaction ${first.txHash} of after`,
+      ],
+    ] as const) {
+      const error = await caught(plan);
+      expect(TxBuildError.is(error, "INVALID_OPTION")).toBe(true);
+      expect(error.details).toMatchObject({ option: "steps" });
+      expect(error.message).toContain(
+        `step "second" withdraws the rewards of ${rewardAddress}, which ${by} withdraws before it`,
+      );
+    }
+  });
+
+  it("of another amount are withdrawn by a step given built only after a transaction that may be in a block", async () => {
+    const { emulator, builder, wallet } = await stepSetup(v, {
+      funds: [100n * ADA, 50n * ADA, 40n * ADA, 30n * ADA],
+    });
+    emulator.setAccount({ rewardAddress, rewards: "5000000" });
+    const old = await builder.build([payTo(alice, 5n * ADA), all()], {
+      payer: wallet,
+    });
+    const taken = [...old.inputs, ...old.collateral!.inputs].map(
+      (input) => input.txHash,
+    );
+    const canSelect = (utxo: { txHash: string }) =>
+      !taken.includes(utxo.txHash);
+    emulator.setAccount({ rewardAddress, rewards: "7000000" });
+    const harvest = [payTo(bob, 3n * ADA), all(7_000_000n)];
+    const first = await builder.build(harvest, { payer: wallet, canSelect });
+    const own = await builder.plan(
+      { first: harvest },
+      { payer: wallet, canSelect },
+    );
+    for (const refused of [builder.plan({ first, old }), own.add({ old })]) {
+      const error = await caught(refused);
+      expect(TxBuildError.is(error, "INVALID_OPTION")).toBe(true);
+      expect(error.details).toMatchObject({ option: "steps" });
+      expect(error.message).toContain(
+        `step "old" withdraws the rewards of ${rewardAddress}, which step "first" withdraws before it`,
+      );
+    }
+
+    // Of the one in a block the account may have received that much since
+    await first.sign({ signers: wallet });
+    await first.submit();
+    emulator.setAccount({ rewardAddress, rewards: "5000000" });
+    const plan = await builder.plan({ old }, { payer: wallet, after: first });
+    await plan.run();
+    expect(plan.status).toBe("final");
+  });
+
+  it("none of them are withdrawn by any number of steps given built, each to run its script", async () => {
+    const { emulator, builder, wallet } = await stepSetup(v, {
+      funds: [100n * ADA, 50n * ADA, 40n * ADA, 30n * ADA],
+    });
+    emulator.setAccount({ rewardAddress, rewards: "0" });
+    const first = await builder.build([payTo(alice, 5n * ADA), all(0n)], {
+      payer: wallet,
+    });
+    const taken = [...first.inputs, ...first.collateral!.inputs].map(
+      (input) => input.txHash,
+    );
+    const second = await builder.build([payTo(bob, 3n * ADA), all(0n)], {
+      payer: wallet,
+      canSelect: (utxo) => !taken.includes(utxo.txHash),
+    });
+    const plan = await builder.plan({ first, second }, { payer: wallet });
+    await plan.run();
+    expect(plan.status).toBe("final");
+    expect(paidTo(emulator, bob)).toEqual([3n * ADA]);
+  });
+
+  it("are taken before a step given built that withdraws nothing from it", async () => {
+    const { emulator, builder, wallet } = await stepSetup(v, {
+      funds: [100n * ADA, 50n * ADA, 40n * ADA, 30n * ADA],
+    });
+    emulator.setAccount({ rewardAddress, rewards: "7000000" });
+    // It runs the script alone, as it may once the account is empty
+    const runs = await builder.build([payTo(bob, 3n * ADA), all(0n)], {
+      payer: wallet,
+    });
+    const plan = await builder.plan(
+      { harvest: [payTo(alice, 5n * ADA), all()], runs },
+      { payer: wallet },
+    );
+    expect(plan.step("harvest").prototype.body.withdrawals).toEqual({
+      [rewardAddress]: "7000000",
+    });
+    await plan.run();
+    expect(plan.status).toBe("final");
   });
 });
 

@@ -66,6 +66,12 @@ export type ResolveContext = {
    * stays as given
    */
   unread?: ReadonlySet<string>;
+  /**
+   * What the transactions before this one withdraw: reward addresses with lovelace. An account
+   * holds nothing after them, though the provider still answers with that very balance; another
+   * balance is what it has received since
+   */
+  withdrawn?: readonly (readonly [rewardAddress: string, lovelace: string])[];
   /** Told of the answers of the provider, placed by their out refs, before any is read whole */
   onPlaced?: (placed: readonly PlacedUtxos[]) => void;
 };
@@ -470,7 +476,10 @@ export const resolveValidity = (
  * A script withdrawal without a reward address, with the script's own reward address on the
  * network; it comes from the hash the part holds. Any other part is returned as it is.
  */
-const withRewardAddress = (part: TxPart, network: NetworkConfig): TxPart => {
+export const withRewardAddress = (
+  part: TxPart,
+  network: NetworkConfig,
+): TxPart => {
   if (part.kind !== "withdrawal" || part.rewardAddress !== undefined)
     return part;
   const { witness } = part as WithdrawalPart & {
@@ -503,10 +512,13 @@ const rewardBalance = (info: unknown): string => {
   return BigInt(rewards as string | number | bigint).toString();
 };
 
-/** The reward balances of the stake addresses whose whole balance is withdrawn */
+/**
+ * The reward balances of the stake addresses whose whole balance is withdrawn, after the
+ * transactions before this one
+ */
 const fetchRewardBalances = async (
   parts: readonly TxPart[],
-  ctx: Pick<ResolveContext, "provider">,
+  ctx: Pick<ResolveContext, "provider" | "withdrawn">,
 ): Promise<Map<string, string>> => {
   const addresses = new Set<string>();
   for (const part of parts)
@@ -535,7 +547,11 @@ const fetchRewardBalances = async (
         throw failed(error);
       }
       try {
-        balances.set(address, rewardBalance(info));
+        const balance = rewardBalance(info);
+        const taken = ctx.withdrawn?.some(
+          ([from, lovelace]) => from === address && lovelace === balance,
+        );
+        balances.set(address, taken ? "0" : balance);
       } catch (error) {
         throw failed(error);
       }

@@ -30,7 +30,8 @@ type Credential = ReturnType<typeof rewardCredential>;
 export interface WithdrawalParams extends PartParams {
   /**
    * Lovelace to withdraw, which must be the whole reward balance; `"all"` looks the balance up
-   * before assembly. With a script credential, `0n` runs the script without withdrawing anything
+   * before assembly, and is nothing once an earlier step of the plan or a transaction of `after`
+   * has withdrawn it. With a script credential, `0n` runs the script without withdrawing anything
    */
   amount: bigint | "all";
 }

@@ -274,7 +274,8 @@ started at once:
   scripts — are taken from `knownUtxos`, the outputs of `after` and a snapshot payer's UTxOs; the
   rest are fetched with one `fetchUTxOs(txHash)` per transaction hash. Protocol parameters and
   cost models (these only when a Plutus script runs) unless the options give them, and reward
-  balances of withdrawals with `amount: "all"`, are read alongside.
+  balances of withdrawals with `amount: "all"`, are read alongside; a balance that a transaction
+  of `after` withdraws is gone, whatever the provider still answers.
 - Every read goes through the `CachedFetcher` shared by every builder, wallet and evaluator over
   the same provider object: a transaction's outputs are fetched once per hash, parameters kept
   until the epoch ends, chain state for a few seconds, and concurrent equal requests share one.
@@ -351,8 +352,11 @@ the minimum for the signed transaction.
 
 Redeemers without execution units are first priced at an even share of `maxTxExMem` /
 `maxTxExSteps` (less any units given), so the first round over-provisions rather than
-under-provisions; such a round judges funds by that upper estimate and can end in
-`INSUFFICIENT_FUNDS`. Then, each round, up to five:
+under-provisions. When so high a fee leaves a round short of lovelace, or with inputs that do not
+fit, the round without any units tells whether a lower fee may pass. What is refused even then is
+thrown as the first try told it when it lacked the same, the need of a shortage an upper bound, else
+as that round tells it. Otherwise an eighth of the units is tried, a 64th and a 512th, before the
+round without any is taken. Then, each round, up to five:
 
 1. Balance with the current units, serialize, and evaluate. An evaluator that sets
    `acceptsKnownUtxos` (the default `OfflineEvaluatorScalus`, `TxEmulator`) is handed every UTxO
@@ -361,13 +365,16 @@ under-provisions; such a round judges funds by that upper estimate and can end i
    takes.
 2. Map each result back to its part through the assembled redeemers.
 3. A redeemer still on its placeholder takes the evaluated units; one already evaluated keeps
-   its units unless evaluation now needs more. When nothing changes, the evaluated transaction is
-   the result (`EVALUATION_NOT_CONVERGED` otherwise).
+   its units unless evaluation now needs more, those of a round with an input more too. When
+   nothing changes, the evaluated transaction is the result (`EVALUATION_NOT_CONVERGED`
+   otherwise).
 
 Execution units given on a part are checked, not replaced: evaluation needing more is
 `EXUNITS_TOO_LOW`. After `evaluator: null` nothing is evaluated: given units are taken as stated,
 and a redeemer without units is `MISSING_EVALUATOR`. A failing script is `EVALUATION_FAILED`, its
-failures mapped to parts and labels.
+failures mapped to parts and labels. One that fails at an estimated fee may bound the fee, or
+refuse an input selected for it, and with that input one may take more than the units given for it:
+the scripts are run once more, at the fee without their units, before either is thrown.
 
 ### Serialization and the result
 
