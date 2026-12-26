@@ -548,6 +548,43 @@ describe.each(VALIDATORS)("a plan in place of another (%s)", (v) => {
       expect(times(emulator, address, lovelace * ADA)).toBe(1);
   });
 
+  it("steps with lists of their own for one address: an input any of the lists holds is shared", async () => {
+    for (const whole of [0, 1]) {
+      const { emulator, builder, wallet, address } = await stepSetup(v, {
+        funds: [30n * ADA],
+      });
+      const old = await builder.plan(
+        { a: payTo(alice, 3n * ADA) },
+        { id: "order", payer: wallet },
+      );
+      await old.run({ waitFor: "sent", submitter: swallowing() });
+      emulator.fund(address, { lovelace: 50n * ADA });
+      const { utxos } = await builder.readPayer(address);
+      // One step may take all the wallet holds, the other what was received since
+      const lists = [utxos, utxos.filter((u) => u.value.lovelace > 30n * ADA)];
+      const [first, second] = whole === 0 ? lists : [...lists].reverse();
+      const next = await old.replan({
+        id: "order:2",
+        steps: {
+          a: {
+            parts: payTo(alice, 3n * ADA),
+            payer: { changeAddress: address, utxos: first! },
+          },
+          b: {
+            parts: payTo(bob, 4n * ADA),
+            payer: { changeAddress: address, utxos: second! },
+          },
+        },
+      });
+      expect(next.step("a").inputs.map(key)).toContain(
+        key(old.step("a").inputs[0]!),
+      );
+      await next.run({ signers: wallet });
+      expect(next.status).toBe("final");
+      expect(times(emulator, alice, 3n * ADA)).toBe(1);
+    }
+  });
+
   describe("two payers", () => {
     const twoPayers = async (hidden?: Set<string>) => {
       const ctx = await stepSetup(v, {

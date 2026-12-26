@@ -11,6 +11,7 @@ import { Script, toScriptRef } from "@meshsdk/core-cst";
 import type { PartContext } from "./normalize";
 import type {
   OutputDatumInput,
+  OutputDatumOf,
   OutputPart,
   PartParams,
   ValueInput,
@@ -53,7 +54,8 @@ const unitShown = (unit: unknown): string =>
     ? unit
     : shownValue(unit);
 
-const toValue = (ctx: PartContext, value: ValueInput) => {
+/** Lovelace and assets as an output holds them, checked; no lovelace when none is given */
+export const toValue = (ctx: PartContext, value: ValueInput) => {
   if (typeof value !== "object" || value === null)
     fail(
       ctx,
@@ -129,7 +131,8 @@ const toValue = (ctx: PartContext, value: ValueInput) => {
   };
 };
 
-const toDatum = (
+/** The datum of an output as the output holds it, with the datum to publish when it is embedded */
+export const toDatum = (
   ctx: PartContext,
   datum: OutputDatumInput,
 ): { plutus_data: DataOptionPrototype; embeddedDatum?: PlutusDataVariant } => {
@@ -204,9 +207,19 @@ export interface OutputParams extends PartParams {
   value: ValueInput;
   /**
    * A datum held inline, or as a hash; an inline datum given as CBOR is one item of Plutus
-   * data, with no bytes after it
+   * data, with no bytes after it. With `change: true` also a function of all the output holds
+   * and of the fee, for a contract whose state counts them
    */
-  datum?: OutputDatumInput;
+  datum?: OutputDatumInput | OutputDatumOf;
+  /**
+   * `true`: the transaction's change goes into this output, over the `value` stated here, and no
+   * other change output is made. One output of a transaction may have it (DUPLICATE_PART). Change
+   * that does not fit one output is VALUE_TOO_LARGE: `changeSelection` divides it. The payer's
+   * UTxOs are selected, and withdrawals with `when: "needed"` made, only when the output is at the
+   * payer's change address; at any other address the inputs the parts name pay, so that nothing of
+   * the payer goes there unseen
+   */
+  change?: boolean;
   /**
    * A Plutus or native script made available as a reference script; a Plutus script's code
    * flat or in one or two CBOR wrappings. An object: the CBOR of a script given as a text, or
@@ -230,7 +243,23 @@ export const output = (params: OutputParams): OutputPart => {
       "INVALID_ADDRESS",
       `reward address ${params.address} cannot receive transaction outputs`,
     );
-  const datum = params.datum && toDatum(ctx, params.datum);
+  if (params.change !== undefined && typeof params.change !== "boolean")
+    fail(
+      ctx,
+      "INVALID_DATA",
+      `invalid change ${shownValue(params.change)}: expected a boolean`,
+    );
+  const build = typeof params.datum === "function" ? params.datum : undefined;
+  if (build && !params.change)
+    fail(
+      ctx,
+      "INVALID_DATA",
+      "a datum given as a function is for the output that takes the change: give change: true, or the datum as a value",
+    );
+  const datum =
+    params.datum && !build
+      ? toDatum(ctx, params.datum as OutputDatumInput)
+      : undefined;
   return freeze({
     kind: "output",
     output: {
@@ -243,6 +272,8 @@ export const output = (params: OutputParams): OutputPart => {
       }),
     },
     ...(datum?.embeddedDatum && { embeddedDatum: datum.embeddedDatum }),
+    ...(params.change && { change: true as const }),
+    ...(build && { datum: { type: "deferred" as const, build } }),
     ...labelOf(params.label),
   });
 };

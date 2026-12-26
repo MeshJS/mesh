@@ -24,10 +24,10 @@ import {
   BuiltTxData,
   output,
   OutputDatum,
-  OutRef,
   PartsInput,
   referenceInput,
   SelectInputs,
+  SelectionContext,
   spend,
   TxBuilder,
   TxBuildError,
@@ -161,15 +161,12 @@ const scriptSpend = (lovelace = ada(10)) =>
 
 /** A `coinSelection` recording each call, answering with `answer` */
 const recording = (
-  answer: (...args: Parameters<SelectInputs>) => readonly OutRef[] = (
-    _,
-    candidates,
-  ) => candidates.slice(0, 1),
+  answer: SelectInputs = ({ candidates }) => candidates.slice(0, 1),
 ) => {
-  const calls: Parameters<SelectInputs>[] = [];
-  const coinSelection: SelectInputs = (need, candidates, context) => {
-    calls.push([need, candidates, context]);
-    return answer(need, candidates, context);
+  const calls: SelectionContext[] = [];
+  const coinSelection: SelectInputs = (context) => {
+    calls.push(context);
+    return answer(context);
   };
   return { coinSelection, calls };
 };
@@ -228,7 +225,7 @@ describe("TxBuilder: canSelect", () => {
     expect(keysOf(built.inputs)).toEqual([keyOf(other)]);
   });
 
-  it("narrows collateral too, asking once about each UTxO it could let be selected", async () => {
+  it("narrows collateral too, asking once for each use about each UTxO it could let be selected", async () => {
     const small = utxo(ada(5));
     const large = utxo(ada(8));
     const locked = utxo(ada(50), {}, scriptAddress);
@@ -242,14 +239,19 @@ describe("TxBuilder: canSelect", () => {
     const asked: string[] = [];
     const built = await scripted().build([scriptSpend(), pay(ada(2))], {
       payer,
-      canSelect: (u) => {
-        asked.push(keyOf(u));
+      canSelect: (u, use) => {
+        asked.push(`${use} ${keyOf(u)}`);
         return keyOf(u) !== keyOf(small);
       },
     });
     expect(keysOf(built.collateral!.inputs)).toEqual([keyOf(large)]);
     // The script-locked UTxO is not asked about, and no UTxO twice over the evaluation rounds
-    expect(asked).toEqual([keyOf(small), keyOf(large)]);
+    expect(asked).toEqual([
+      `payment ${keyOf(small)}`,
+      `payment ${keyOf(large)}`,
+      `collateral ${keyOf(small)}`,
+      `collateral ${keyOf(large)}`,
+    ]);
 
     await expectCode(
       () =>
@@ -310,7 +312,7 @@ describe("TxBuilder: coinSelection", () => {
     expect(keysOf(builtIn.selectedInputs)).toEqual(keysOf([tokens, big]));
 
     // One candidate named twice is taken once
-    const { coinSelection, calls } = recording((_, candidates) => [
+    const { coinSelection, calls } = recording(({ candidates }) => [
       candidates[1]!,
       candidates[2]!,
       candidates[2]!,
@@ -322,11 +324,28 @@ describe("TxBuilder: coinSelection", () => {
     });
     expect(keysOf(built.selectedInputs)).toEqual(keysOf([tokens, middle]));
     expect(calls).toHaveLength(1);
-    const [need, candidates, context] = calls[0]!;
-    // The output less the spent UTxO, before any fee
-    expect(need).toStrictEqual({ lovelace: ada(18), [paidUnit]: 5n });
+    const { candidates, price, ...context } = calls[0]!;
     expect(keysOf(candidates)).toEqual(keysOf([big, tokens, middle]));
-    expect(context).toEqual({ round: 0, selected: [], fee: 0n, params });
+    expect(price).toBeInstanceOf(Function);
+    expect(context).toStrictEqual({
+      // The output less the spent UTxO, before any fee
+      need: { lovelace: ada(18), [paidUnit]: 5n },
+      reason: "payment",
+      last: [],
+      selected: [],
+      inputs: [spent],
+      outputs: [
+        {
+          index: 0,
+          address: recipient,
+          value: { lovelace: ada(20), [paidUnit]: 5n },
+        },
+      ],
+      round: 0,
+      fee: 0n,
+      feeIsEstimate: false,
+      params,
+    });
   });
 
   it("is given a frozen copy of the parameters, so a later build on the provider keeps its fee", async () => {
@@ -341,10 +360,10 @@ describe("TxBuilder: coinSelection", () => {
     const attempts: unknown[] = [];
     const built = await onProvider().build(pay(ada(20)), {
       payer,
-      coinSelection: (_, candidates, context) => {
-        expect(Object.isFrozen(context.params)).toBe(true);
+      coinSelection: ({ candidates, params: given }) => {
+        expect(Object.isFrozen(given)).toBe(true);
         try {
-          (context.params as { minFeeA: number }).minFeeA = 0;
+          (given as { minFeeA: number }).minFeeA = 0;
         } catch (error) {
           attempts.push(error);
         }
@@ -359,11 +378,84 @@ describe("TxBuilder: coinSelection", () => {
     );
   });
 
+  it("cannot change what the build goes on with, nor can the other functions that choose", async () => {
+    const own = [utxo(ada(12)), utxo(ada(9)), utxo(ada(8))];
+    const refused = new Set<string>();
+    /** A slip: it sums into the first UTxO of a list, then empties the list */
+    const spoil = (name: string, list: readonly Utxo[] | undefined) => {
+      try {
+        (list![0]!.value as { lovelace: bigint }).lovelace += ada(5);
+      } catch (error) {
+        if (error instanceof TypeError) refused.add(name);
+      }
+      try {
+        (list as Utxo[]).length = 0;
+      } catch {
+        // A list that is no copy is frozen
+      }
+    };
+    const of = (spoiling: boolean) =>
+      scripted().build([scriptSpend(), pay(ada(17))], {
+        payer: snapshot(own),
+        canSelect: (u) => {
+          if (spoiling) spoil("canSelect", [u]);
+          return true;
+        },
+        coinSelection: ({ candidates, inputs, outputs }) => {
+          const answer = candidates.slice(0, 1);
+          if (spoiling) {
+            spoil("candidates", candidates);
+            spoil("inputs", inputs);
+            spoil("outputs", outputs as unknown as Utxo[]);
+          }
+          return answer;
+        },
+        changeSelection: ({ inputs, unspent, outputs }) => {
+          const value = { lovelace: ada(outputs.length) };
+          if (spoiling) {
+            spoil(
+              "inputs of the change",
+              inputs.map((input) => input.utxo),
+            );
+            spoil("unspent", unspent);
+            spoil("outputs of the change", outputs as unknown as Utxo[]);
+          }
+          return { create: [{ value }] };
+        },
+        collateralSelection: ({ candidates, inputs }) => {
+          const answer = candidates.filter((u) => !inputs.includes(u));
+          if (spoiling) {
+            spoil("collateral", candidates);
+            spoil("inputs of the collateral", inputs);
+          }
+          return answer.slice(0, 1);
+        },
+      });
+    nextLock = 0;
+    const built = await of(true);
+    nextLock = 0;
+    expect(built.tx).toBe((await of(false)).tx);
+    expect(Array.from(refused).sort()).toEqual([
+      "canSelect",
+      "candidates",
+      "collateral",
+      "inputs",
+      "inputs of the change",
+      "inputs of the collateral",
+      "outputs",
+      "outputs of the change",
+      "unspent",
+    ]);
+    // What the application gave stays its own
+    expect(own.some((u) => Object.isFrozen(u.value))).toBe(false);
+    expect(sumOf(own)).toBe(ada(29));
+  });
+
   it("matches the out refs it returns whatever the case of their hash", async () => {
     const [a, b] = [utxo(ada(5)), utxo(ada(10))];
     const built = await offline().build(pay(ada(2)), {
       payer: snapshot([a, b]),
-      coinSelection: (_, candidates) => [
+      coinSelection: ({ candidates }) => [
         {
           txHash: candidates[1]!.txHash.toUpperCase(),
           outputIndex: candidates[1]!.outputIndex,
@@ -383,10 +475,10 @@ describe("TxBuilder: coinSelection", () => {
     });
     expect(keysOf(built.selectedInputs)).toEqual(keysOf([a, b]));
     expect(calls).toHaveLength(2);
-    const [, candidates, context] = calls[1]!;
-    expect(keysOf(context.selected)).toEqual(keysOf([a]));
+    const { candidates, selected } = calls[1]!;
+    expect(keysOf(selected)).toEqual(keysOf([a]));
     expect(keysOf(candidates)).toEqual(keysOf([b, c]));
-    expect(calls.map(([, , ctx]) => ctx.round)).toEqual([0, 1]);
+    expect(calls.map(({ round }) => round)).toEqual([0, 1]);
   });
 
   it("is INVALID_SELECTION for a UTxO that is not a candidate", async () => {
@@ -418,9 +510,24 @@ describe("TxBuilder: coinSelection", () => {
           offline().build(pay(ada(12)), { payer, canSelect, coinSelection }),
         "INVALID_SELECTION",
       );
-      expect(error.details.utxo).toStrictEqual(ref(named));
+      expect(error.details).toStrictEqual({
+        reason: "notACandidate",
+        utxo: ref(named),
+      });
       expect(error.retryable).toBe(false);
     }
+  });
+
+  it("is told to be synchronous when it answers with a promise", async () => {
+    const error = await expectCode(
+      () =>
+        offline().build(pay(ada(1)), {
+          payer: snapshot([utxo(ada(5))]),
+          coinSelection: (async () => []) as never,
+        }),
+      "INVALID_OPTION",
+    );
+    expect(error.message).toContain("it is a promise");
   });
 
   it("is INVALID_OPTION when it answers with something that is not a list of out refs", async () => {
@@ -529,16 +636,16 @@ describe("TxBuilder: coinSelection", () => {
     expect(built.change.map((o) => o.address)).toEqual([wallet]);
     // Once per pass, for the payment only: collateral is never asked for
     expect(calls.length).toBeGreaterThan(0);
-    for (const [need, , context] of calls) {
-      expect(context.selected).toEqual([]);
-      expect(need.lovelace).toBeLessThanOrEqual(ada(20) + context.fee);
+    for (const { need, selected, fee } of calls) {
+      expect(selected).toEqual([]);
+      expect(need.lovelace).toBeLessThanOrEqual(ada(20) + fee);
     }
   });
 
   it("is asked for one lovelace when nothing is missing and the transaction has no input", async () => {
     const stake = keyHashToRewardAddress(keyHashHex(5), 0);
     const [a, b] = [utxo(ada(5)), utxo(ada(7))];
-    const { coinSelection, calls } = recording((_, candidates) => [
+    const { coinSelection, calls } = recording(({ candidates }) => [
       candidates[1]!,
     ]);
     const built = await offline().build(
@@ -549,14 +656,15 @@ describe("TxBuilder: coinSelection", () => {
       { payer: snapshot([a, b]), coinSelection },
     );
     expect(calls).toHaveLength(1);
-    expect(calls[0]![0]).toStrictEqual({ lovelace: 1n });
+    expect(calls[0]!.need).toStrictEqual({ lovelace: 1n });
+    expect(calls[0]!.reason).toBe("input");
     expect(keysOf(built.inputs)).toEqual([keyOf(b)]);
   });
 
   it("is asked with zero lovelace when only tokens are short", async () => {
     const spent = utxo(ada(50));
     const holder = utxo(ada(2), { [paidUnit]: 7n });
-    const { coinSelection, calls } = recording((_, candidates) =>
+    const { coinSelection, calls } = recording(({ candidates }) =>
       candidates.filter((u) => u.value[paidUnit] !== undefined),
     );
     const built = await offline().build(
@@ -565,8 +673,8 @@ describe("TxBuilder: coinSelection", () => {
     );
     expect(calls.length).toBeGreaterThan(0);
     // The spent UTxO covers the lovelace, before any fee: only the tokens are asked for
-    expect(calls[0]![0]).toStrictEqual({ lovelace: 0n, [paidUnit]: 5n });
-    expect(calls[0]![2].fee).toBe(0n);
+    expect(calls[0]!.need).toStrictEqual({ lovelace: 0n, [paidUnit]: 5n });
+    expect(calls[0]!.fee).toBe(0n);
     expect(keysOf(built.selectedInputs)).toEqual([keyOf(holder)]);
   });
 

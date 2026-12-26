@@ -56,6 +56,8 @@ export type StepOptions = Pick<
   | "payer"
   | "canSelect"
   | "coinSelection"
+  | "collateralSelection"
+  | "changeSelection"
   | "sendAllTo"
   | "fee"
   | "registeredPools"
@@ -102,8 +104,8 @@ export type PlanSteps = Readonly<Record<string, PlanStep>>;
  * the data options (`knownUtxos`, `registeredPools`, `extraKeyWitnesses`, `topUpCollateral`,
  * `collateralReturn`, `consolidate`, and the payer's change address) are written into the plan,
  * of `knownUtxos` a copy made once, each entry read only when a step names it, also a step added
- * later; `payer`, `after`, `canSelect`, `coinSelection`, `signal` and `trace` are kept by the
- * object only, or not at all.
+ * later; `payer`, `after`, `canSelect`, `coinSelection`, `collateralSelection`,
+ * `changeSelection`, `signal` and `trace` are kept by the object only, or not at all.
  */
 export type PlanOptions = Omit<BuildOptions, "after"> &
   PlanDeadlines & {
@@ -153,7 +155,9 @@ export type PlanOptions = Omit<BuildOptions, "after"> &
 export type ResumeOptions = {
   /**
    * Signs when a call names no signer, when it can sign. Pays the steps `add` and `replan`
-   * build that name no payer, when its change address is the plan's
+   * build that name no payer, when its change address is the plan's; when it gives the parts that
+   * spend its UTxOs, also those `replan` builds again whose own payer, of this address, gave
+   * some, unless the payer given to that call has the address
    */
   payer?: Payer;
   /** Gets the warnings of the plan; never recorded */
@@ -215,7 +219,7 @@ export type RunOptions = {
 export type TxStepStatus =
   /** Signatures are missing */
   | "built"
-  /** Fully signed; the plan has not sent it */
+  /** Signed by every key it needs, those a native script alone names apart; not sent yet */
   | "signed"
   /** Delivered: accepted, or the outcome is unknown */
   | "sent"
@@ -272,9 +276,17 @@ export type TxStep = Readonly<BuiltTxData> & {
    */
   readonly kind?: "consolidation" | "prebuilt";
   readonly status: TxStepStatus;
-  /** The keys the transaction needs that have not signed it yet, each with its roles */
+  /**
+   * The keys the transaction needs that have not signed it yet, each with its roles. A key that
+   * only a native script names is never listed, as which of them sign is the script's choice;
+   * `run()` asks for them, and does not send the step before they satisfy the script
+   */
   readonly missing: readonly RequiredKey[];
-  /** The transaction with every witness it needs, from `signed` on */
+  /**
+   * The transaction with the signatures it holds, from `signed` on: with every one it needs but
+   * those a native script may still ask for, which `run()` waits for, and the bootstrap witness of
+   * a Byron address, which it does not
+   */
   readonly signedTx?: string;
   /** The names of the earlier steps whose outputs it spends, reads or puts up as collateral */
   readonly standsOn: readonly string[];
@@ -333,6 +345,11 @@ export type TxStepJSON = {
   readonly given?: {
     readonly parts: readonly unknown[];
     readonly options?: Record<string, unknown>;
+    /**
+     * The payer that pays for it, now or in a plan this one was made in place of, came with parts
+     * that spend its UTxOs, which no record holds
+     */
+    readonly payerParts?: true;
   };
 };
 
@@ -418,7 +435,8 @@ export type TxPlanJSON = {
   readonly steps: readonly TxStepJSON[];
   /**
    * The library's: the data options of the plan and the plan's payer's change address; nothing
-   * about `canSelect`, `coinSelection`, signers or the submitter
+   * about `canSelect`, `coinSelection`, `collateralSelection`, `changeSelection`, signers or the
+   * submitter
    */
   readonly options: Record<string, unknown>;
 };

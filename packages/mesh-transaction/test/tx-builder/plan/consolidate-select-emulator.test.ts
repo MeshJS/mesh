@@ -79,7 +79,7 @@ describe.each(VALIDATORS)(
         expect(error.message).not.toMatch(/[Ll]ink step/);
         expect(TxBuildError.is(error.cause, "INVALID_OPTION")).toBe(true);
         expect(error.cause.details.option).toBe("steps");
-        expect(error.cause.message).toMatch(/leaves no change/);
+        expect(error.cause.message).toMatch(/a script locks its change/);
       },
       LONG,
     );

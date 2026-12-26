@@ -81,7 +81,11 @@ import {
   withWitnesses,
   writeWitnessSet,
 } from "../../src/tx-builder/sign";
-import { askedKeys, countedKeys } from "../../src/tx-builder/witnesses";
+import {
+  askedKeys,
+  countedKeys,
+  scriptsLackSignatures,
+} from "../../src/tx-builder/witnesses";
 import {
   alwaysSucceedCbor,
   baseAddress,
@@ -2781,6 +2785,93 @@ describe("askedKeys", () => {
       { keyHash: c, roles: ["nativeScript"] },
     ]);
     expect(countedKeys(upper)).toEqual([a, b, c]);
+  });
+});
+
+describe("scriptsLackSignatures", () => {
+  const [a, b, c] = [1, 2, 3].map((n) => keyHashHex(n)) as [
+    string,
+    string,
+    string,
+  ];
+  type Script = TxSigners["nativeScripts"][number];
+  const sig = (keyHash: string): Script => ({
+    type: "SCRIPT_PUBKEY",
+    value: { addr_keyhash: keyHash },
+  });
+  const all = (...native_scripts: Script[]): Script => ({
+    type: "SCRIPT_ALL",
+    value: { native_scripts },
+  });
+  const any = (...native_scripts: Script[]): Script => ({
+    type: "SCRIPT_ANY",
+    value: { native_scripts },
+  });
+  const atLeast = (n: bigint, ...native_scripts: Script[]): Script => ({
+    type: "SCRIPT_N_OF_K",
+    value: { n, native_scripts },
+  });
+  const from = (slot: number): Script => ({
+    type: "TIMELOCK_START",
+    value: { slot: String(slot) },
+  });
+  const until = (slot: number): Script => ({
+    type: "TIMELOCK_EXPIRY",
+    value: { slot: String(slot) },
+  });
+  const lacks = (
+    scripts: Script | Script[],
+    signed: string[],
+    validity?: { invalidBefore?: number; invalidHereafter?: number },
+  ) => scriptsLackSignatures([scripts].flat(), new Set(signed), validity);
+
+  it("is whether more of the keys a script names have to sign", () => {
+    expect(lacks(sig(a), [])).toBe(true);
+    expect(lacks(sig(a), [b])).toBe(true);
+    expect(lacks(sig(a), [a])).toBe(false);
+    // A key named in upper case is the one that signed
+    expect(lacks(sig("AB".repeat(28)), ["ab".repeat(28)])).toBe(false);
+    expect(lacks(all(sig(a), sig(b)), [a])).toBe(true);
+    expect(lacks(all(sig(a), sig(b)), [a, b])).toBe(false);
+    expect(lacks(any(sig(a), sig(b)), [])).toBe(true);
+    expect(lacks(any(sig(a), sig(b)), [b])).toBe(false);
+    const two = atLeast(2n, sig(a), sig(b), sig(c));
+    expect(lacks(two, [c])).toBe(true);
+    expect(lacks(two, [a, c])).toBe(false);
+    expect(lacks(any(all(sig(a), sig(b)), sig(c)), [a])).toBe(true);
+    expect(lacks(any(all(sig(a), sig(b)), sig(c)), [c])).toBe(false);
+    // Each of the scripts that run
+    expect(lacks([sig(a), sig(b)], [a])).toBe(true);
+    expect(lacks([sig(a), sig(b)], [a, b])).toBe(false);
+    expect(lacks([], [])).toBe(false);
+  });
+
+  it("asks nothing of scripts no key can satisfy, or that need none", () => {
+    expect(lacks(all(), [])).toBe(false);
+    expect(lacks(atLeast(0n, sig(a)), [])).toBe(false);
+    expect(lacks(atLeast(-1n, sig(a)), [])).toBe(false);
+    // The ledger refuses these whoever signs
+    expect(lacks(any(), [])).toBe(false);
+    expect(lacks(atLeast(2n, sig(a)), [])).toBe(false);
+    expect(lacks([sig(a), any()], [])).toBe(false);
+  });
+
+  it("reads a time lock against the slots the transaction states, as the ledger does", () => {
+    const late = all(sig(a), from(100));
+    expect(lacks(late, [], { invalidBefore: 100 })).toBe(true);
+    expect(lacks(late, [a], { invalidBefore: 100 })).toBe(false);
+    // Without a lower bound, or with one before the lock, no signature helps
+    expect(lacks(late, [])).toBe(false);
+    expect(lacks(late, [], { invalidBefore: 99 })).toBe(false);
+    const early = all(sig(a), until(100));
+    expect(lacks(early, [], { invalidHereafter: 100 })).toBe(true);
+    expect(lacks(early, [])).toBe(false);
+    expect(lacks(early, [], { invalidHereafter: 101 })).toBe(false);
+    // One of two ways to spend: before the lock both keys, from it on one of them
+    const either = any(all(sig(a), sig(b)), all(sig(a), from(100)));
+    expect(lacks(either, [a])).toBe(true);
+    expect(lacks(either, [a], { invalidBefore: 100 })).toBe(false);
+    expect(lacks(either, [b], { invalidBefore: 100 })).toBe(true);
   });
 });
 

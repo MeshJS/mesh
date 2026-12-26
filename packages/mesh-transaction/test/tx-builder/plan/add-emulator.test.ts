@@ -1,5 +1,6 @@
 import type { TxEmulator } from "@meshsdk/tx-emulator";
 import { mConStr0 } from "@meshsdk/core";
+import { scriptHashToRewardAddress } from "@meshsdk/core-cst";
 
 import type { TxPlan } from "../../../src/tx-builder/plan/plan";
 import {
@@ -7,9 +8,10 @@ import {
   TxBuildError,
   TxPlanError,
   validity,
+  withdrawal,
 } from "../../../src/tx-builder";
 import { MAX_STEPS } from "../../../src/tx-builder/plan/make";
-import { alwaysSucceedCbor } from "../../test-util";
+import { alwaysSucceedCbor, alwaysSucceedHash } from "../../test-util";
 import {
   advance,
   caught,
@@ -243,6 +245,93 @@ describe.each(VALIDATORS)("an added step (%s)", (v) => {
       );
       expect(c.standsOn).toEqual([]);
     }
+  });
+
+  it("withdraws the rewards a step before it leaves: none while that may still land, the account's own once it is final", async () => {
+    const rewardAddress = scriptHashToRewardAddress(alwaysSucceedHash, 0);
+    const withdrawing = (address: string) => [
+      payTo(address, 5n * ADA),
+      withdrawal.plutus({
+        script: plutus,
+        amount: "all",
+        redeemer: { data: mConStr0([]) },
+      }),
+    ];
+    const of = (plan: TxPlan, name: string) =>
+      plan.step(name).prototype.body.withdrawals;
+    const held = { rewardAddress, rewards: "7000000" };
+    {
+      const { emulator, builder, wallet } = await stepSetup(v);
+      emulator.setAccount(held);
+      const plan = await builder.plan(
+        { a: withdrawing(alice) },
+        { payer: wallet },
+      );
+      await plan.run({ submitter: swallowing(), waitFor: "sent" });
+      await plan.add({ c: withdrawing(carol) });
+      expect(of(plan, "a")).toEqual({ [rewardAddress]: "7000000" });
+      expect(of(plan, "c")).toEqual({ [rewardAddress]: "0" });
+    }
+    {
+      const ctx = await stepSetup(v);
+      ctx.emulator.setAccount(held);
+      const { plan } = await pendingAfterFinal(ctx, withdrawing(alice));
+      // As much again since
+      ctx.emulator.setAccount(held);
+      await plan.add({ c: withdrawing(carol) });
+      expect(of(plan, "c")).toEqual({ [rewardAddress]: "7000000" });
+    }
+  });
+
+  it("given built is refused when it withdraws what a step not final yet does, and taken when it withdraws rewards received since", async () => {
+    const rewardAddress = scriptHashToRewardAddress(alwaysSucceedHash, 0);
+    const harvests = [
+      payTo(carol, 3n * ADA),
+      withdrawal.plutus({
+        script: plutus,
+        amount: "all",
+        redeemer: { data: mConStr0([]) },
+      }),
+    ];
+    const funds = [100n * ADA, 50n * ADA, 40n * ADA, 30n * ADA];
+    const { emulator, builder, wallet } = await stepSetup(v, { funds });
+    emulator.setAccount({ rewardAddress, rewards: "7000000" });
+    const harvest = await builder.build(harvests, { payer: wallet });
+    const taken = [...harvest.inputs, ...harvest.collateral!.inputs].map(ref);
+    const plan = await builder.plan(
+      { a: harvests },
+      {
+        payer: wallet,
+        canSelect: (utxo) => !taken.includes(ref(utxo)),
+        confirmations: 3,
+      },
+    );
+    const error = await caught(plan.add({ harvest }));
+    expectSteps(error);
+    expect(error.message).toContain(
+      `step "harvest" withdraws the rewards of ${rewardAddress}, which step "a" withdraws before it`,
+    );
+    expect(names(plan)).toEqual(["a"]);
+
+    await plan.run();
+    expect(statuses(plan)).toEqual({ a: "included" });
+    emulator.setAccount({ rewardAddress, rewards: "8000000" });
+    const more = await builder.build(harvests, { payer: wallet, after: plan });
+    await plan.add({ more });
+    expect(plan.step("more").prototype.body.withdrawals).toEqual({
+      [rewardAddress]: "8000000",
+    });
+    await plan.run();
+    expect(statuses(plan)).toEqual({ a: "included", more: "included" });
+
+    // Of a final step the account may hold as much again
+    const ctx = await stepSetup(v, { funds });
+    ctx.emulator.setAccount({ rewardAddress, rewards: "7000000" });
+    const { plan: next } = await pendingAfterFinal(ctx, harvests);
+    ctx.emulator.setAccount({ rewardAddress, rewards: "7000000" });
+    const again = await ctx.builder.build(harvests, { payer: ctx.wallet });
+    await next.add({ again });
+    expect(names(next)).toEqual(["a", "x", "again"]);
   });
 
   it("ends an added step at the tip of the call plus the plan's ttlMs, and keeps an end its parts give", async () => {

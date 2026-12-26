@@ -1561,6 +1561,21 @@ describe("assembleTxPrototype: redeemer functions", () => {
     expect(error.cause).toBeInstanceOf(Error);
   });
 
+  it("refuses a promise as such, whose failure stays its own", async () => {
+    const unhandled: unknown[] = [];
+    const seen = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", seen);
+    try {
+      const error = failing(() => Promise.reject(new Error("late")));
+      expect(error.details).toEqual({ reason: "invalidData" });
+      expect(error.message).toContain("returned a promise");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", seen);
+    }
+  });
+
   it("takes no asynchronous function", () => {
     spend.plutus({
       utxo: scriptUtxo("aa".repeat(32), 0),

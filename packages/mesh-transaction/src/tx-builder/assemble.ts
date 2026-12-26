@@ -64,6 +64,7 @@ import {
   voterKey,
 } from "./ordering";
 import { encodePlutusData, errorText } from "./parts/normalize";
+import { isPromise } from "./parts/shape";
 import { unresolved } from "./parts/unresolved";
 import { readOutRef, utxoKey } from "./parts/utxo";
 import { addValues, subtractValues, toValuePrototype, valueOf } from "./value";
@@ -213,6 +214,10 @@ const checkRepeats = (byKind: PartsByKind) => {
   atMostOne(byKind.donation, "donation");
   atMostOne(byKind.treasuryValue, "treasury value");
   atMostOne(byKind.networkId, "network id");
+  atMostOne(
+    byKind.output.filter((p) => p.change),
+    "output with change: true",
+  );
   checkUnique(byKind.metadata, (p) => p.metadataLabel, "metadata label");
 };
 
@@ -317,6 +322,22 @@ export const unresolvedError = (gaps: PartGaps[]) =>
 export const assembleTxPrototype = (
   parts: readonly TxPart[],
   options: AssembleTxOptions,
+): AssembledTx => assemble(parts, options, false);
+
+/**
+ * `assembleTxPrototype` for a transaction that is only measured. It may lack what a redeemer
+ * function looks up, an output made of the change, say, while there is none: the lookup then gives
+ * the position after the last one, which takes as many bytes
+ */
+export const assembleToMeasure = (
+  parts: readonly TxPart[],
+  options: AssembleTxOptions,
+): AssembledTx => assemble(parts, options, true);
+
+const assemble = (
+  parts: readonly TxPart[],
+  options: AssembleTxOptions,
+  measuring: boolean,
 ): AssembledTx => {
   const gaps = incomplete(parts);
   if (gaps.length > 0) throw unresolvedError(gaps);
@@ -556,7 +577,7 @@ export const assembleTxPrototype = (
     witnessSet.redeemers = redeemers.map((r): RedeemerPrototype => ({
       tag: { type: r.tag } as RedeemerTagPrototype,
       index: r.index.toString(),
-      data: redeemerData(r, positions),
+      data: redeemerData(r, positions, measuring),
       ex_units: { ...r.exUnits },
     }));
   }
@@ -594,6 +615,8 @@ type FinalPositions = {
   referenceInput: Map<string, number>;
   /** Position of the first output part with each label */
   output: Map<string, number>;
+  /** How many outputs there are, with a label or without */
+  outputs: number;
 };
 
 const finalPositions = (
@@ -611,6 +634,7 @@ const finalPositions = (
     input: new Map(spends.map((p, i) => [outRef(p.input), i])),
     referenceInput: new Map(referenceInputs.map((r, i) => [outRef(r), i])),
     output,
+    outputs: outputs.length,
   };
 };
 
@@ -639,6 +663,7 @@ const redeemerContext = (
   redeemer: AssembledRedeemer,
   positions: FinalPositions,
   raised: Set<unknown>,
+  measuring: boolean,
 ): RedeemerContext => {
   const refuse = (
     reason: "notAnInput" | "notAReferenceInput" | "noSuchOutput",
@@ -653,6 +678,12 @@ const redeemerContext = (
     raised.add(error);
     return error;
   };
+  /** The position of an item among so many; of one that is lacking, only to be measured */
+  const positionOf = (
+    items: ReadonlyMap<string, number>,
+    key: string,
+    count = items.size,
+  ) => items.get(key) ?? (measuring ? count : undefined);
   // Arrow functions: bound, and blind to the extra arguments of `map`
   return Object.freeze({
     self: redeemer.index,
@@ -666,7 +697,7 @@ const redeemerContext = (
     ),
     input: (ref: InputRef) => {
       const key = askedOutRef(ref);
-      const position = positions.input.get(key);
+      const position = positionOf(positions.input, key);
       if (position === undefined)
         throw refuse(
           "notAnInput",
@@ -677,7 +708,7 @@ const redeemerContext = (
     },
     referenceInput: (ref: InputRef) => {
       const key = askedOutRef(ref);
-      const position = positions.referenceInput.get(key);
+      const position = positionOf(positions.referenceInput, key);
       if (position === undefined)
         throw refuse(
           "notAReferenceInput",
@@ -687,7 +718,7 @@ const redeemerContext = (
       return position;
     },
     output: (label: string) => {
-      const position = positions.output.get(label);
+      const position = positionOf(positions.output, label, positions.outputs);
       if (position === undefined) {
         const labels = Array.from(positions.output.keys(), (l) =>
           JSON.stringify(l),
@@ -702,11 +733,6 @@ const redeemerContext = (
   });
 };
 
-const isThenable = (value: unknown) =>
-  value !== null &&
-  (typeof value === "object" || typeof value === "function") &&
-  typeof (value as { then?: unknown }).then === "function";
-
 /**
  * The data of a redeemer as the witness set holds it: a copy of the part's data, or what its
  * function returns for the final transaction
@@ -714,6 +740,7 @@ const isThenable = (value: unknown) =>
 const redeemerData = (
   redeemer: AssembledRedeemer,
   positions: FinalPositions,
+  measuring: boolean,
 ): PlutusDataVariant => {
   const { data } = (redeemer.part.witness as PlutusWitness).redeemer;
   if (data.type !== "deferred")
@@ -723,7 +750,7 @@ const redeemerData = (
   const raised = new Set<unknown>();
   let value: unknown;
   try {
-    value = data.build(redeemerContext(redeemer, positions, raised));
+    value = data.build(redeemerContext(redeemer, positions, raised, measuring));
   } catch (error) {
     // A lookup of its own context keeps its reason; anything else is the function's failure
     if (raised.has(error)) throw error;
@@ -739,11 +766,8 @@ const redeemerData = (
       `the redeemer function returned ${message}`,
       { ...context, details: { reason: "invalidData" }, cause },
     );
-  if (isThenable(value)) {
-    // Its outcome is never read; a rejection must not go unhandled
-    (value as PromiseLike<unknown>).then(undefined, () => undefined);
+  if (isPromise(value))
     throw invalid("a promise: a redeemer function must be synchronous");
-  }
   if (value === undefined || typeof value === "function")
     throw invalid(`${typeof value}, not Plutus data`);
   try {

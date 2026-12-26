@@ -1,4 +1,7 @@
-import { resolvePlutusScriptAddress } from "@meshsdk/core-cst";
+import {
+  resolveNativeScriptAddress,
+  resolvePlutusScriptAddress,
+} from "@meshsdk/core-cst";
 
 import type { BuiltTxData, Utxo } from "../../../src/tx-builder";
 import type { LinkedPart, TxPart } from "../../../src/tx-builder/parts/types";
@@ -607,7 +610,7 @@ describe("rootGuards", () => {
     parts,
   });
 
-  it("the guard of a root is its first spent input that a read holds", () => {
+  it("the guard of a root is the first spent input that the read of the earliest step holds", () => {
     const reads = new Map([["wallet", [x2, x1, y1]]]);
     expect(choice(rootGuards([b, c], reads, [pay("main")]))).toEqual({
       roots: { b: `main:${X}#0` },
@@ -630,9 +633,9 @@ describe("rootGuards", () => {
           ]),
         ),
       ).toEqual({
-        // X#0 is held by the wallet alone, and the first step of the wallet is main
-        roots: { b: `main:${X}#0` },
-        added: [`main:${X}#0`],
+        // X#0 is held by the wallet alone, whose first step may stand on the treasury's before it
+        roots: { b: `first:${X}#1` },
+        added: [`first:${X}#1`],
       });
     }
     // The second input, when no read holds the first
@@ -705,6 +708,73 @@ describe("rootGuards", () => {
         rootGuards([b], new Map([["wallet", [atScript(x1)]]]), [pay("main")]),
       ),
     ).toEqual({ roots: { b: null }, added: [] });
+  });
+
+  it("takes what a key locks before what a native script does, and what a Plutus script does last", () => {
+    const native = { type: "all" as const, scripts: [] };
+    const plutus = { code: alwaysSucceedCbor, version: "V3" as const };
+    const address = resolveNativeScriptAddress(native, 0);
+    const locks = ["key", "native", "plutus"] as const;
+    const places = [0, 1, 2];
+    // Whatever the order of the inputs in the body
+    for (const order of [
+      locks,
+      [...locks].reverse(),
+      [1, 2, 0].map((i) => locks[i]!),
+    ]) {
+      const held = places.map((i) => {
+        const u = owned(X, i);
+        return order[i] === "native"
+          ? { ...u, address }
+          : order[i] === "plutus"
+            ? atScript(u)
+            : u;
+      });
+      const spendOf = (u: Utxo) =>
+        u.address === address
+          ? spend.native({ utxo: u, script: native })
+          : u.address === SCRIPT_ADDRESS
+            ? spend.plutus({
+                utxo: u,
+                script: plutus,
+                redeemer: { data: { alternative: 0, fields: [] } },
+              })
+            : spend.pubKey({ utxo: u });
+      const root = step(
+        "r",
+        body(
+          hash(0x15),
+          places.map((i) => [X, i] as const),
+        ),
+      );
+      const guardAmong = (of: readonly string[]) =>
+        choice(
+          rootGuards(
+            [root],
+            new Map([
+              ["wallet", held.filter((_, i) => of.includes(order[i]!))],
+            ]),
+            [pay("main")],
+            spendOf,
+          ),
+        ).roots.r;
+      const at = (lock: string) =>
+        `main:${X}#${(order as readonly string[]).indexOf(lock)}`;
+      expect(guardAmong(locks)).toBe(at("key"));
+      expect(guardAmong(["plutus", "native"])).toBe(at("native"));
+      expect(guardAmong(["plutus"])).toBe(at("plutus"));
+    }
+    // Of equal ones the first; and one the payer cannot spend in that step is passed over
+    const reads = new Map([["wallet", [x2, x1]]]);
+    expect(
+      choice(
+        rootGuards([b], reads, [pay("main")], (u, { name }) =>
+          name === "main" && outRefOf(u) === outRefOf(x1)
+            ? undefined
+            : spend.pubKey({ utxo: u }),
+        ),
+      ).added,
+    ).toEqual([`main:${X}#1`]);
   });
 
   it("adds nothing for an input the step's parts spend already, and skips one they only read", () => {

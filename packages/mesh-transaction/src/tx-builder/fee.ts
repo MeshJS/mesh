@@ -43,17 +43,22 @@ export const toRatio = (value: number | string): Ratio => {
   return { n, d };
 };
 
-/** The protocol parameters a build reads as whole numbers */
-const INTEGER_PARAMETERS = [
+/** The protocol parameters a build reads as numbers */
+const NUMBER_PARAMETERS = [
   "minFeeA",
   "minFeeB",
   "maxTxSize",
   "maxValSize",
-  "maxTxExMem",
-  "maxTxExSteps",
   "collateralPercent",
   "maxCollateralInputs",
   "coinsPerUtxoSize",
+] as const satisfies readonly (keyof Protocol)[];
+
+/** The protocol parameters a build reads as whole numbers */
+const INTEGER_PARAMETERS = [
+  ...NUMBER_PARAMETERS,
+  "maxTxExMem",
+  "maxTxExSteps",
 ] as const satisfies readonly (keyof Protocol)[];
 
 /** The protocol parameters a build reads as decimal numbers */
@@ -110,6 +115,16 @@ export const checkProtocol = (
       `invalid protocol parameter ${field}: ${value === undefined ? "missing" : String(value)}`,
     );
   }
+};
+
+/**
+ * Checked protocol parameters, those a build reads as numbers written so: `checkProtocol` takes
+ * them as digits and as a bigint too, which do not mix with numbers
+ */
+export const withNumbers = (params: Protocol): Protocol => {
+  const out = { ...params };
+  for (const field of NUMBER_PARAMETERS) out[field] = Number(params[field]);
+  return out;
 };
 
 /**
@@ -441,7 +456,8 @@ export const minFee = (
  * the lovelace itself, and the output's datum and reference script. The part's own lovelace is
  * not counted, so a part with lovelace and the same part without give the same number: the one
  * a build puts into an output given without lovelace. Pure and synchronous; no I/O.
- * @throws TxBuildError INVALID_OPTION for an `output` that is not an output part, and `params`
+ * @throws TxBuildError INVALID_OPTION for an `output` that is not an output part, or whose datum
+ *   is a function, since the size of what it returns is known only in a build; and for `params`
  *   without a whole `coinsPerUtxoSize`
  */
 export const minCoin = (
@@ -455,6 +471,12 @@ export const minCoin = (
     !isRecord(output.output.amount)
   )
     throw invalidArgument("output", output, "an output part, made by output()");
+  if (output.datum)
+    throw invalidArgument(
+      "output",
+      output,
+      "an output part whose datum is a value, not a function",
+    );
   checkParams(params, ["coinsPerUtxoSize"]);
   return outputMinCoin(
     {

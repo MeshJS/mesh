@@ -183,7 +183,7 @@ describe.each(VALIDATORS)(
           lovelace: 5n * ADA,
           [wanted]: 1000n,
         }).input;
-        const leastFirst: SelectInputs = (need, candidates) => {
+        const leastFirst: SelectInputs = ({ need, candidates }) => {
           const sorted = [...candidates].sort((a, b) =>
             a.value.lovelace < b.value.lovelace
               ? -1

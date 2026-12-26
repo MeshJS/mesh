@@ -404,9 +404,9 @@ describe("out refs reported", () => {
         ),
       "INVALID_SELECTION",
     );
-    expect(error.details.utxo).toStrictEqual({
-      txHash: foreign.txHash,
-      outputIndex: foreign.outputIndex,
+    expect(error.details).toStrictEqual({
+      reason: "notACandidate",
+      utxo: { txHash: foreign.txHash, outputIndex: foreign.outputIndex },
     });
   });
 });

@@ -1091,9 +1091,21 @@ describe("TxBuilder: bad values", () => {
     ["signal", { signal: { aborted: false } }],
     ["signal", { signal: { addEventListener: () => {} } }],
     ["coinSelection", { coinSelection: [] }],
+    ["coinSelection", { coinSelection: { selectInputs: () => [] } }],
+    ["coinSelection", { coinSelection: { name: "", selectInputs: () => [] } }],
+    ["coinSelection", { coinSelection: { name: "custom" } }],
     [
       "coinSelection",
-      { coinSelection: { name: "custom", selectInputs: () => [] } },
+      {
+        coinSelection: { name: "custom", options: 5, selectInputs: () => [] },
+      },
+    ],
+    ["coinSelection", { coinSelection: (_need: unknown, _of: unknown) => [] }],
+    ["changeSelection", { changeSelection: [] }],
+    ["changeSelection", { changeSelection: { name: "custom" } }],
+    [
+      "changeSelection",
+      { changeSelection: (_a: unknown, _b: unknown) => ({}) },
     ],
   ])("refuses an option %s of the wrong type: %p", async (option, options) => {
     await invalid(option, (builder, walletPayer) =>

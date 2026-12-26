@@ -4,6 +4,7 @@ import { resolvePlutusScriptAddress } from "@meshsdk/core-cst";
 import type { SelectInputs, Utxo } from "../../../src/tx-builder";
 import {
   collateral,
+  mint,
   output,
   referenceInput,
   spend,
@@ -132,6 +133,35 @@ describe.each(VALIDATORS)(
     );
 
     it(
+      "serves a step that is short of the fee estimated for its script alone, and does not fit",
+      async () => {
+        const { emulator, builder, wallet } = await fragmented(
+          v,
+          coins(110, 2n * ADA),
+          { maxTxSize: 4096, plutus: true },
+        );
+        // All the wallet holds but 2.5 ada: less than the estimate and the least change take
+        const lovelace = 217_500_000n;
+        const plan = await builder.plan(
+          [
+            mint.plutus({
+              script,
+              assets: { aa: 1n },
+              redeemer: { data: mConStr0([]) },
+            }),
+            pay({ lovelace }),
+          ],
+          { payer: wallet },
+        );
+        expect(consolidationsOf(plan).length).toBeGreaterThan(0);
+        await plan.run();
+        expect(plan.status).toBe("final");
+        expect(paidTo(emulator, recipient)).toEqual([lovelace]);
+      },
+      LONG,
+    );
+
+    it(
       "takes no UTxO the step before it reads or puts up as collateral when the served step names all its change",
       async () => {
         const { emulator, builder, wallet, address } = await fragmented(
@@ -155,7 +185,7 @@ describe.each(VALIDATORS)(
         const reserved = [keyOf(read), keyOf(putUp)];
         // The served step's selection takes the two first: its failed build selected them
         const returned: string[][] = [];
-        const theseFirst: SelectInputs = (need, candidates) => {
+        const theseFirst: SelectInputs = ({ need, candidates }) => {
           const sorted = [
             ...candidates.filter((utxo) => reserved.includes(keyOf(utxo))),
             ...candidates.filter((utxo) => !reserved.includes(keyOf(utxo))),
@@ -196,7 +226,7 @@ describe.each(VALIDATORS)(
         const a = plan.step("a");
         expect(a.referenceInputs.map(keyOf)).toEqual([keyOf(read)]);
         expect(a.collateral!.inputs.map(keyOf)).toEqual([keyOf(putUp)]);
-        expect(returned[0]!.slice(0, 2)).toEqual(reserved);
+        expect(returned[0]!.slice(0, 2).sort()).toEqual([...reserved].sort());
         const extra = consolidationsOf(plan);
         expect(extra.length).toBeGreaterThan(0);
         // The change of a is all b's: the first consolidation step stands on nothing

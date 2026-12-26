@@ -1,7 +1,7 @@
 import { DEFAULT_PROTOCOL_PARAMETERS, Protocol } from "@meshsdk/core";
 
 import { output, TxBuilder, TxBuildError, Utxo } from "../../src/tx-builder";
-import { bundleTokens } from "../../src/tx-builder/balance";
+import { bundleTokens } from "../../src/tx-builder/change";
 import { valueSize } from "../../src/tx-builder/fee";
 import { toMultiAsset } from "../../src/tx-builder/value";
 import { baseAddress } from "../test-util";

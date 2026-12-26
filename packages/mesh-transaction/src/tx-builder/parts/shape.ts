@@ -1,5 +1,5 @@
 // What an error tells of a value given where a text is taken that may be a key given by mistake
-// (an address, among others): its shape, never the text
+// (an address, among others): its shape, never the text; and whether a value is a promise
 
 /**
  * What a text is, without the text: its length, and the prefix of a bech32 text, which says what
@@ -39,6 +39,21 @@ export const shownValue = (value: unknown): string => {
     default:
       return givenShape(value);
   }
+};
+
+/**
+ * Whether a function of the application that must answer at once returned a promise. Its outcome is
+ * never read, and a rejection does not go unhandled
+ */
+export const isPromise = (value: unknown): boolean => {
+  if (
+    value === null ||
+    (typeof value !== "object" && typeof value !== "function") ||
+    typeof (value as { then?: unknown }).then !== "function"
+  )
+    return false;
+  (value as PromiseLike<unknown>).then(undefined, () => undefined);
+  return true;
 };
 
 /**
